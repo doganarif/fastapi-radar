@@ -1,9 +1,13 @@
+"""Logging handler that stores log records for the dashboard."""
+
 import logging
 import traceback
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from .middleware import request_context
 from .models import CapturedLog
+from .utils import redact_sensitive_data
 
 
 class RadarLoggingHandler(logging.Handler):
@@ -27,8 +31,10 @@ class RadarLoggingHandler(logging.Handler):
         self._get_session = get_session
 
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name == "fastapi_radar":  # Radar reporting that its storage failed
+            return
         try:
-            message = self.format(record)
+            message = redact_sensitive_data(self.format(record))
 
             exc_text: Optional[str] = None
             if record.exc_info:
@@ -43,7 +49,7 @@ class RadarLoggingHandler(logging.Handler):
                 func_name=record.funcName,
                 thread_name=record.threadName,
                 exc_info=exc_text,
-                request_id=None,
+                request_id=request_context.get(),
                 created_at=datetime.fromtimestamp(record.created, tz=timezone.utc),
             )
             with self._get_session() as session:

@@ -1,6 +1,7 @@
 """Storage models for FastAPI Radar."""
 
 from datetime import datetime, timezone
+from typing import Optional
 
 from sqlalchemy import JSON, Column, DateTime, Float, Integer, Sequence, String, Text
 
@@ -9,7 +10,7 @@ try:
 except ImportError:
     from sqlalchemy.ext.declarative import declarative_base
 
-from sqlalchemy.orm import foreign, relationship  # noqa: F401
+from sqlalchemy.orm import Session, foreign, relationship  # noqa: F401
 
 Base = declarative_base()
 
@@ -186,3 +187,28 @@ class CapturedLog(Base):
     created_at = Column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
     )
+
+
+def delete_captured_data(session: Session, before: Optional[datetime] = None) -> int:
+    """Delete everything Radar captured, or only what is older than ``before``.
+
+    Returns the number of deleted requests.
+    """
+    deleted = {}
+    for model in (
+        CapturedRequest,
+        CapturedQuery,
+        CapturedException,
+        CapturedLog,
+        Trace,
+        Span,
+        SpanRelation,
+        BackgroundTask,
+    ):
+        query = session.query(model)
+        if before is not None:
+            query = query.filter(model.created_at < before)
+        deleted[model] = query.delete(synchronize_session=False)
+
+    session.commit()
+    return deleted[CapturedRequest]

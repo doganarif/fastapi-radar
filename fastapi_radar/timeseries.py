@@ -1,4 +1,5 @@
 """Request timeseries bucketing logic for the Radar dashboard."""
+
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -15,9 +16,8 @@ def _normalize(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 def _fetch_rows(session: Session, start: datetime, end: Optional[datetime] = None):
-    q = (
-        session.query(CapturedRequest.created_at, CapturedRequest.status_code)
-        .filter(CapturedRequest.created_at >= start.replace(tzinfo=timezone.utc))
+    q = session.query(CapturedRequest.created_at, CapturedRequest.status_code).filter(
+        CapturedRequest.created_at >= start.replace(tzinfo=timezone.utc)
     )
 
     if end is not None:
@@ -44,15 +44,27 @@ def _count_buckets(rows, bucket_fn) -> dict:
 def _granularity(span_secs: float):
     """Return (unit, truncate_kwargs, fmt_fn, step) for a given span in seconds."""
     if span_secs <= 2 * 3600:
-        return ("minute", {"second": 0, "microsecond": 0}, lambda d: d.strftime("%H:%M"),
-                timedelta(minutes=1))
+        return (
+            "minute",
+            {"second": 0, "microsecond": 0},
+            lambda d: d.strftime("%H:%M"),
+            timedelta(minutes=1),
+        )
 
     if span_secs > 2 * 86400:
-        return "day", {"hour": 0, "minute": 0, "second": 0, "microsecond": 0}, \
-               lambda d: f"{d.strftime('%a')} {d.month}/{d.day}", timedelta(days=1)
+        return (
+            "day",
+            {"hour": 0, "minute": 0, "second": 0, "microsecond": 0},
+            lambda d: f"{d.strftime('%a')} {d.month}/{d.day}",
+            timedelta(days=1),
+        )
 
-    return ("hour", {"minute": 0, "second": 0, "microsecond": 0}, lambda d: d.strftime("%H:%M"),
-            timedelta(hours=1))
+    return (
+        "hour",
+        {"minute": 0, "second": 0, "microsecond": 0},
+        lambda d: d.strftime("%H:%M"),
+        timedelta(hours=1),
+    )
 
 
 def _build_result(counts, bucket_start, n_buckets, step, fmt_fn) -> List[dict]:
@@ -60,13 +72,16 @@ def _build_result(counts, bucket_start, n_buckets, step, fmt_fn) -> List[dict]:
     for i in range(n_buckets):
         bucket_dt = bucket_start + step * i
         data = counts.get(bucket_dt, {"requests": 0, "errors": 0})
-        result.append({
-            "time": fmt_fn(bucket_dt),
-            "iso_time": bucket_dt.replace(tzinfo=timezone.utc).isoformat(),
-            "requests": data["requests"],
-            "errors": data["errors"],
-        })
+        result.append(
+            {
+                "time": fmt_fn(bucket_dt),
+                "iso_time": bucket_dt.replace(tzinfo=timezone.utc).isoformat(),
+                "requests": data["requests"],
+                "errors": data["errors"],
+            }
+        )
     return result
+
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
@@ -92,12 +107,14 @@ def build_timeseries(
             range_end = range_start + timedelta(minutes=59)
         elif hours > 24:
             days = hours // 24
-            range_start = now.replace(hour=0, minute=0, second=0,
-                                      microsecond=0) - timedelta(days=days - 1)
+            range_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(
+                days=days - 1
+            )
             range_end = now
         else:
-            range_start = now.replace(minute=0, second=0, microsecond=0) - \
-                timedelta(hours=hours - 1)
+            range_start = now.replace(minute=0, second=0, microsecond=0) - timedelta(
+                hours=hours - 1
+            )
             range_end = now
 
     _, trunc, fmt_fn, step = _granularity(span_secs)

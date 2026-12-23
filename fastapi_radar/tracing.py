@@ -133,26 +133,32 @@ class TracingManager:
     def __init__(self, get_session):
         self.get_session = get_session
 
-    def save_trace_context(self, trace_ctx: TraceContext, session: Session = None):
-        """Persist the trace context into the database."""
-        if session is not None:
-            self._save_trace_data(session, trace_ctx)
-        else:
-            with self.get_session() as new_session:
-                self._save_trace_data(new_session, trace_ctx)
-                new_session.commit()
+    def save_trace_context(self, trace_ctx: TraceContext):
+        """Persist the trace context, extending the trace if another request started it."""
+        with self.get_session() as session:
+            self._save_trace(session, trace_ctx.get_trace_summary())
 
-    def _save_trace_data(self, session: Session, trace_ctx: TraceContext):
-        """Write trace, spans, and relations to the given session."""
-        trace_summary = trace_ctx.get_trace_summary()
-        trace = Trace(**trace_summary)
-        session.add(trace)
+            for span_data in trace_ctx.spans.values():
+                session.add(Span(**span_data))
 
-        for span_data in trace_ctx.spans.values():
-            span = Span(**span_data)
-            session.add(span)
+            self._save_span_relations(session, trace_ctx)
+            session.commit()
 
-        self._save_span_relations(session, trace_ctx)
+    def _save_trace(self, session: Session, summary: Dict[str, Any]) -> None:
+        trace = session.get(Trace, summary["trace_id"])
+        if trace is None:
+            session.add(Trace(**summary))
+            return
+
+        started_at = trace.start_time
+        if started_at.tzinfo is None:  # SQLite drops the timezone
+            started_at = started_at.replace(tzinfo=timezone.utc)
+
+        trace.end_time = summary["end_time"]
+        trace.duration_ms = (summary["end_time"] - started_at).total_seconds() * 1000
+        trace.span_count += summary["span_count"]
+        if summary["status"] == "error":
+            trace.status = "error"
 
     def _save_span_relations(self, session: Session, trace_ctx: TraceContext):
         """Store parent-child span relations for optimized querying."""
@@ -190,8 +196,7 @@ class TracingManager:
         with self.get_session() as session:
             from sqlalchemy import text
 
-            waterfall_query = text(
-                """
+            waterfall_query = text("""
                 SELECT
                     s.span_id,
                     s.parent_span_id,
@@ -207,8 +212,7 @@ class TracingManager:
                 LEFT JOIN radar_span_relations r ON s.span_id = r.child_span_id
                 WHERE s.trace_id = :trace_id
                 ORDER BY s.start_time, depth
-            """
-            )
+            """)
 
             result = session.execute(waterfall_query, {"trace_id": trace_id})
 

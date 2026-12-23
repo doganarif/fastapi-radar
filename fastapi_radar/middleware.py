@@ -1,6 +1,7 @@
 """Middleware for capturing HTTP requests and responses."""
 
 import json
+import logging
 import time
 import traceback
 import uuid
@@ -10,11 +11,13 @@ from typing import Callable, Optional
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import Response
 
 from .models import CapturedException, CapturedRequest
 from .tracing import TraceContext, TracingManager, create_trace_context, set_trace_context
 from .utils import get_client_ip, redact_sensitive_data, serialize_headers, truncate_body
+
+logger = logging.getLogger("fastapi_radar")
 
 request_context: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
 
@@ -100,20 +103,21 @@ class RadarMiddleware(BaseHTTPMiddleware):
         )
 
         response = None
-        exception_occurred = False
+        exception_data = None
 
         try:
-            response = original_response = await call_next(request)
+            response = await call_next(request)
 
             captured_request.status_code = response.status_code
             captured_request.response_headers = serialize_headers(response.headers)
 
             if self.capture_response_body:
+                body_iterator = response.body_iterator
 
                 async def capture_response():
                     response_body = ""
                     capturing = True
-                    async for chunk in original_response.body_iterator:
+                    async for chunk in body_iterator:
                         yield chunk
                         if capturing:
                             response_body += chunk.decode("utf-8", errors="ignore")
@@ -130,16 +134,18 @@ class RadarMiddleware(BaseHTTPMiddleware):
                             else:
                                 capturing = len(response_body) < self.max_body_size
 
-                response = StreamingResponse(
-                    content=capture_response(),
-                    status_code=response.status_code,
-                    headers=dict(response.headers),
-                    media_type=response.media_type,
-                )
+                # Swap the iterator only: rebuilding the response would drop repeated
+                # headers such as Set-Cookie.
+                response.body_iterator = capture_response()
 
         except Exception as e:
-            exception_occurred = True
-            self._capture_exception(request_id, e)
+            captured_request.status_code = 500  # what the client gets for an unhandled error
+            exception_data = CapturedException(
+                request_id=request_id,
+                exception_type=type(e).__name__,
+                exception_value=str(e),
+                traceback=traceback.format_exc(),
+            )
 
             # Record exception in span
             if trace_ctx and root_span_id:
@@ -158,7 +164,7 @@ class RadarMiddleware(BaseHTTPMiddleware):
 
             # Finish span tracking
             if trace_ctx and root_span_id:
-                status = "error" if exception_occurred else "ok"
+                status = "error" if exception_data else "ok"
                 trace_ctx.finish_span(
                     root_span_id,
                     status=status,
@@ -168,22 +174,29 @@ class RadarMiddleware(BaseHTTPMiddleware):
                     },
                 )
 
-            with self.get_session() as session:
-                session.add(captured_request)
-                if exception_occurred:
-                    exception_data = self._get_exception_data(request_id)
-                    if exception_data:
-                        session.add(exception_data)
-
-                # Persist trace data
-                if trace_ctx and self.tracing_manager:
-                    self.tracing_manager.save_trace_context(trace_ctx, session=session)
-
-                session.commit()
-
+            self._persist(captured_request, exception_data, trace_ctx)
             request_context.set(None)
 
         return response
+
+    def _persist(
+        self,
+        captured_request: CapturedRequest,
+        exception_data: Optional[CapturedException],
+        trace_ctx: Optional[TraceContext],
+    ) -> None:
+        """Store what was captured. A storage failure must never fail the app's request."""
+        try:
+            with self.get_session() as session:
+                session.add(captured_request)
+                if exception_data:
+                    session.add(exception_data)
+                session.commit()
+
+            if trace_ctx and self.tracing_manager:
+                self.tracing_manager.save_trace_context(trace_ctx)
+        except SQLAlchemyError as error:
+            logger.warning("Could not store request %s: %s", captured_request.request_id, error)
 
     def _should_skip(self, request: Request) -> bool:
         path = request.url.path
@@ -205,20 +218,4 @@ class RadarMiddleware(BaseHTTPMiddleware):
                 return body.decode("utf-8", errors="ignore")
         except Exception:  # nosec B110 - Intentionally silent for body parsing failures
             pass
-        return None
-
-    def _capture_exception(self, request_id: str, exception: Exception) -> None:
-        self._exception_cache = {
-            "request_id": request_id,
-            "exception_type": type(exception).__name__,
-            "exception_value": str(exception),
-            "traceback": traceback.format_exc(),
-        }
-
-    def _get_exception_data(self, request_id: str) -> Optional[CapturedException]:
-        if (
-            hasattr(self, "_exception_cache")
-            and self._exception_cache.get("request_id") == request_id
-        ):
-            return CapturedException(**self._exception_cache)
         return None

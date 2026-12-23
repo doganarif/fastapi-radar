@@ -214,9 +214,7 @@ class TestAttachLogger:
             named_logger.removeHandler(handler)
             named_logger.setLevel(logging.NOTSET)
 
-    def test_attach_logger_does_not_override_more_verbose_level(
-        self, test_engine, storage_engine
-    ):
+    def test_attach_logger_does_not_override_more_verbose_level(self, test_engine, storage_engine):
         """Logger level is left unchanged when it's already more verbose than requested."""
         app = FastAPI()
         radar = Radar(app, db_engine=test_engine, storage_engine=storage_engine)
@@ -246,9 +244,7 @@ class TestAttachLogger:
 
         with radar.get_session() as session:
             logs = (
-                session.query(CapturedLog)
-                .filter(CapturedLog.logger_name == "test.e2e_store")
-                .all()
+                session.query(CapturedLog).filter(CapturedLog.logger_name == "test.e2e_store").all()
             )
         assert len(logs) >= 1
         assert any("stored in db" in log.message for log in logs)

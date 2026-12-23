@@ -66,15 +66,12 @@ class TestRadarInitialization:
 
         assert radar.dashboard_path in radar.exclude_paths
 
-    def test_radar_with_async_engine(self, storage_engine):
-        """Test Radar with async storage engine."""
-        app = FastAPI()
+    def test_radar_rejects_async_storage_engine(self):
+        """Radar stores through sync sessions, so an async engine must fail at startup."""
         async_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
 
-        radar = Radar(app, storage_engine=async_engine)
-
-        assert radar._is_async_storage is True
-        assert radar.storage_engine == async_engine
+        with pytest.raises(TypeError, match="synchronous engine"):
+            Radar(FastAPI(), storage_engine=async_engine)
 
     def test_radar_with_custom_db_path(self, test_engine):
         """Test Radar with custom database path."""
@@ -259,5 +256,7 @@ class TestRadarFullIntegration:
         assert response.status_code == 200
 
         response = client.get(
-            "/__radar/api/requests/timeseries?hours=168&start_time=2024-01-01T00:00:00Z&end_time=2024-01-07T00:00:00Z")  # noqa: E501
+            "/__radar/api/requests/timeseries",
+            params={"start_time": "2024-01-01T00:00:00Z", "end_time": "2024-01-07T00:00:00Z"},
+        )
         assert response.status_code == 200

@@ -1,27 +1,29 @@
 """Main Radar class for FastAPI Radar."""
 
-import asyncio
+import json
 import logging
 import multiprocessing
 import os
 import sys
-import threading
+import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import NullPool, StaticPool
+from sqlalchemy.pool import QueuePool
 
 from .api import create_api_router
 from .capture import QueryCapture
 from .middleware import RadarMiddleware
-from .models import Base
+from .models import Base, delete_captured_data
 
 
 def is_reload_worker() -> bool:
@@ -45,14 +47,29 @@ def is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
+def create_duckdb_engine(storage_url: str, **engine_options: Any) -> Engine:
+    """Create a DuckDB engine that gives every session its own connection.
+
+    A DuckDB connection holds one transaction at a time, so concurrent requests cannot
+    share one. An unnamed in-memory database is private to its connection; naming it
+    lets all pooled connections see the same data.
+    """
+    url = make_url(storage_url)
+    if url.database in (None, "", ":memory:"):
+        url = url.set(database=f":memory:radar_{uuid.uuid4().hex}")
+
+    # Unlimited overflow: waiting for a free connection would block the event loop.
+    return create_engine(url, poolclass=QueuePool, max_overflow=-1, **engine_options)
+
+
 class Radar:
     query_capture: Optional[QueryCapture]
 
     def __init__(
         self,
         app: FastAPI,
-        db_engine: Optional[Engine] = None,
-        storage_engine: Optional[Union[Engine, AsyncEngine]] = None,
+        db_engine: Optional[Union[Engine, AsyncEngine]] = None,
+        storage_engine: Optional[Engine] = None,
         dashboard_path: str = "/__radar",
         max_requests: int = 1000,
         retention_hours: int = 24,
@@ -67,6 +84,13 @@ class Radar:
         auth_dependency: Optional[Callable] = None,
         max_body_size: int = 10000,
     ):
+        if isinstance(storage_engine, AsyncEngine):
+            raise TypeError(
+                "storage_engine must be a synchronous engine because Radar stores data through "
+                "synchronous sessions. Use create_engine() with a sync driver such as psycopg2. "
+                "Async engines are supported for db_engine."
+            )
+
         self.app = app
         self.db_engine = db_engine
         self.dashboard_path = dashboard_path
@@ -94,7 +118,7 @@ class Radar:
             storage_url = os.environ.get("RADAR_STORAGE_URL")
             if storage_url:
                 if "duckdb" in storage_url:
-                    self.storage_engine = create_engine(storage_url, poolclass=StaticPool)
+                    self.storage_engine = create_duckdb_engine(storage_url)
                 else:
                     self.storage_engine = create_engine(storage_url)
             else:
@@ -136,43 +160,21 @@ class Radar:
                         "Data will not persist between reloads.",
                         UserWarning,
                     )
-                    self.storage_engine = create_engine(
-                        "duckdb:///:memory:",
-                        connect_args={
-                            "read_only": False,
-                            "config": {"memory_limit": "500mb"},
-                        },
-                        poolclass=StaticPool,
-                    )
+                    storage_url = "duckdb:///:memory:"
                 else:
-                    self.storage_engine = create_engine(
-                        f"duckdb:///{radar_db_path}",
-                        connect_args={
-                            "read_only": False,
-                            "config": {"memory_limit": "500mb"},
-                        },
-                        poolclass=NullPool,
-                    )
+                    storage_url = f"duckdb:///{radar_db_path}"
 
-        # Check if storage_engine is async or sync
-        # If async, we'll use it for DDL operations but keep sessions sync
-        # by accessing the sync engine from the async engine
-        self._use_session_lock = isinstance(
-            getattr(self.storage_engine, "pool", None), StaticPool
+                self.storage_engine = create_duckdb_engine(
+                    storage_url,
+                    connect_args={
+                        "read_only": False,
+                        "config": {"memory_limit": "500mb"},
+                    },
+                )
+
+        self.SessionLocal = sessionmaker(
+            autocommit=False, autoflush=False, bind=self.storage_engine
         )
-        self._session_lock = threading.Lock() if self._use_session_lock else None
-
-        if isinstance(self.storage_engine, AsyncEngine):
-            # For async engines, get the underlying sync engine for session operations
-            # The middleware and other components use sessions synchronously
-            self._is_async_storage = True
-            sync_engine = self.storage_engine.sync_engine
-            self.SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=sync_engine)
-        else:
-            self._is_async_storage = False
-            self.SessionLocal = sessionmaker(
-                autocommit=False, autoflush=False, bind=self.storage_engine
-            )
 
         self._setup_middleware()
 
@@ -185,8 +187,6 @@ class Radar:
     @contextmanager
     def get_session(self) -> Session:
         """Get a database session for radar storage."""
-        if self._session_lock is not None:
-            self._session_lock.acquire()
         session = self.SessionLocal()
         try:
             yield session
@@ -195,8 +195,6 @@ class Radar:
             raise
         finally:
             session.close()
-            if self._session_lock is not None:
-                self._session_lock.release()
 
     def attach_logger(
         self,
@@ -253,6 +251,8 @@ class Radar:
         from fastapi import Depends, HTTPException, Request
         from fastapi.responses import FileResponse
 
+        from . import __version__
+
         dashboard_dir = Path(__file__).parent / "dashboard" / "dist"
 
         if not dashboard_dir.exists():
@@ -305,18 +305,20 @@ class Radar:
                 content = index_path.read_text(encoding="utf-8")
                 root_path = request.scope.get("root_path", "").rstrip("/")
                 base_path = root_path + self.dashboard_path.rstrip("/") + "/"
+                # Asset URLs are relative, so nested pages need the base to resolve them.
                 injection = (
-                    f'<script>window.__RADAR_BASE_PATH__ = "{base_path}";</script>'
+                    f'<base href="{escape(base_path)}">'
+                    f"<script>window.__RADAR_BASE_PATH__ = {json.dumps(base_path)};"
+                    f"window.__RADAR_VERSION__ = {json.dumps(__version__)};</script>"
                 )
-                content = content.replace("</head>", f"{injection}\n</head>", 1)
+                content = content.replace("<head>", f"<head>{injection}", 1)
                 return HTMLResponse(content=content)
             else:
                 return {"error": "Dashboard not found. Please build the dashboard."}
 
     def _create_placeholder_dashboard(self, dashboard_dir: Path) -> None:
         index_html = dashboard_dir / "index.html"
-        index_html.write_text(
-            """
+        index_html.write_text("""
 <!DOCTYPE html>
 <html lang="en" data-theme="{theme}">
 <head>
@@ -431,85 +433,29 @@ class Radar:
     </script>
 </body>
 </html>
-        """.replace(
-                "{theme}", self.theme
-            )
-        )
+        """.replace("{theme}", self.theme))
 
     def create_tables(self) -> None:
         """Create database tables.
 
         With dev mode (fastapi dev), this safely handles
         multiple process attempts to create tables.
-
-        Supports both sync and async storage engines.
         """
         try:
-            if isinstance(self.storage_engine, AsyncEngine):
-                # For async engines, we need to run the DDL in a sync context
-                async def _create_tables():
-                    async with self.storage_engine.begin() as conn:
-                        await conn.run_sync(Base.metadata.create_all)
-
-                # Check if there's already an event loop running
-                try:
-                    asyncio.get_running_loop()
-                except RuntimeError:
-                    # No event loop running, safe to use asyncio.run()
-                    asyncio.run(_create_tables())
-                else:
-                    # Event loop is running, we need to run in a thread
-                    import concurrent.futures
-
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(asyncio.run, _create_tables())
-                        future.result()
-            else:
-                Base.metadata.create_all(bind=self.storage_engine)
+            Base.metadata.create_all(bind=self.storage_engine)
         except Exception as e:
             error_msg = str(e).lower()
             if "already exists" not in error_msg and "lock" not in error_msg:
                 raise
 
     def drop_tables(self) -> None:
-        """Drop all Radar tables.
+        """Drop all Radar tables."""
+        Base.metadata.drop_all(bind=self.storage_engine)
 
-        Supports both sync and async storage engines.
-        """
-        if isinstance(self.storage_engine, AsyncEngine):
-            # For async engines, we need to run the DDL in a sync context
-            async def _drop_tables():
-                async with self.storage_engine.begin() as conn:
-                    await conn.run_sync(Base.metadata.drop_all)
-
-            # Check if there's already an event loop running
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                # No event loop running, safe to use asyncio.run()
-                asyncio.run(_drop_tables())
-            else:
-                # Event loop is running, we need to run in a thread
-                import concurrent.futures
-
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, _drop_tables())
-                    future.result()
-        else:
-            Base.metadata.drop_all(bind=self.storage_engine)
-
-    def cleanup(self, older_than_hours: Optional[int] = None) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from .models import CapturedRequest
+    def cleanup(self, older_than_hours: Optional[int] = None) -> int:
+        """Delete captured data older than the retention period."""
+        hours = older_than_hours or self.retention_hours
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
 
         with self.get_session() as session:
-            hours = older_than_hours or self.retention_hours
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-
-            deleted = (
-                session.query(CapturedRequest).filter(CapturedRequest.created_at < cutoff).delete()
-            )
-
-            session.commit()
-            return deleted
+            return delete_captured_data(session, before=cutoff)
