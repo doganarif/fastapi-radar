@@ -3,47 +3,65 @@
 import hashlib
 import re
 from functools import lru_cache
-from typing import Any, Dict, Iterable, Mapping, Tuple
+from typing import Any, Dict, Iterable, Mapping, Match, Tuple
 
 REDACTED = "***REDACTED***"
 
-_SENSITIVE = (
-    r"[\w.\-]*(?:passw(?:or)?d|passphrase|pwd|secret|token(?!s|iz)|api[-_]?key|credential"
-    r"|private[-_]?key|credit[-_]?card|card[-_]?number|cookie|authorization|signature)[\w.\-]*"
-    r"|auth|cvv|cvc|otp|pin|ssn"
-)
-_SENSITIVE_NAME = re.compile(rf"(?:{_SENSITIVE}|x[-_]auth[\w\-]*)\Z", re.IGNORECASE)
-# The closing quote may be missing: bodies are cut at max_body_size.
-_QUOTED_PAIR = re.compile(
-    rf"""(["'])({_SENSITIVE})\1(\s*:\s*)"""
-    r"""(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|-?\d[\d.]*)""",
+# Every pattern here also runs on text from strangers, so each must take linear time.
+_SECRET_WORDS = re.compile(
+    r"passw(?:or)?d|passphrase|pwd|secret|token(?!s|iz)|api[-_]?key|credential|private[-_]?key"
+    r"|credit[-_]?card|card[-_]?number|cookie|authorization|signature|x[-_]auth",
     re.IGNORECASE,
 )
-_FORM_PAIR = re.compile(rf"(^|[?&])({_SENSITIVE}|key|sig)=[^&\s\"'<>]+", re.IGNORECASE)
+_SECRET_NAMES = {"auth", "cvv", "cvc", "otp", "pin", "ssn"}
+_SECRET_NAMES_IN_URLS = {"key", "sig"}  # too common as names in JSON
+
+# The closing quote may be missing: bodies are cut at max_body_size.
+_QUOTED_PAIR = re.compile(
+    r"""(["'])([\w.\-]{1,100})\1(\s{0,20}:\s{0,20})"""
+    r"""(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|-?\d[\d.]*)"""
+)
+_FORM_PAIR = re.compile(r"""(^|[?&])([\w.\-]{1,100})=[^&\s"'<>]+""")
 _BEARER = re.compile(r"\b(Bearer)\s+[\w\-.~+/]{16,}=*", re.IGNORECASE)
-_JWT = re.compile(r"\beyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
+_JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
+_SQL_PARAMETERS = re.compile(r"\[parameters: .*\]")
+
+
+def is_sensitive(name: str, in_url: bool = False) -> bool:
+    """Whether a header, field or parameter holds a secret, judged by its name."""
+    known = name.lower() in _SECRET_NAMES or bool(_SECRET_WORDS.search(name))
+    return known or (in_url and name.lower() in _SECRET_NAMES_IN_URLS)
 
 
 def redact_text(text: str) -> str:
     """Remove secrets from a body, URL, log message or traceback."""
-    text = _QUOTED_PAIR.sub(rf"\1\2\1\3\1{REDACTED}\1", text)
-    text = _FORM_PAIR.sub(rf"\1\2={REDACTED}", text)
-    text = _BEARER.sub(rf"\1 {REDACTED}", text)
-    text = _JWT.sub(REDACTED, text)
+
+    def quoted(pair: Match[str]) -> str:
+        quote, name, colon = pair[1], pair[2], pair[3]
+        if not is_sensitive(name):
+            return pair[0]
+        return f"{quote}{name}{quote}{colon}{quote}{REDACTED}{quote}"
+
+    def form(pair: Match[str]) -> str:
+        return f"{pair[1]}{pair[2]}={REDACTED}" if is_sensitive(pair[2], in_url=True) else pair[0]
+
+    text = _FORM_PAIR.sub(form, _QUOTED_PAIR.sub(quoted, text))
+    text = _JWT.sub(REDACTED, _BEARER.sub(rf"\1 {REDACTED}", text))
     return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
 
 
-def is_sensitive(name: str) -> bool:
-    return bool(_SENSITIVE_NAME.match(name))
-
-
-def redact_values(values: Mapping[str, Any]) -> Dict[str, Any]:
+def redact_values(values: Mapping[str, str], in_url: bool = False) -> Dict[str, str]:
     """Remove the values whose names give them away as secrets."""
     return {
-        name: REDACTED if is_sensitive(name) else redact_text(value) if value else value
+        name: REDACTED if is_sensitive(name, in_url) else redact_text(value)
         for name, value in values.items()
     }
+
+
+def hide_sql_parameters(text: str) -> str:
+    """Remove the parameters that SQLAlchemy puts into its error messages."""
+    return _SQL_PARAMETERS.sub("[parameters hidden]", text)
 
 
 def decode_headers(headers: Iterable[Tuple[bytes, bytes]]) -> Dict[str, str]:
@@ -55,7 +73,8 @@ def decode_headers(headers: Iterable[Tuple[bytes, bytes]]) -> Dict[str, str]:
     return result
 
 
-def truncate(text: str, max_length: int) -> str:
+def truncate(text: Any, max_length: int) -> str:
+    text = str(text)
     if len(text) <= max_length:
         return text
     return f"{text[:max_length]}... [truncated {len(text) - max_length} characters]"

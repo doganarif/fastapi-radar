@@ -7,7 +7,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .recording import active_recording
-from .utils import REDACTED, is_sensitive, truncate
+from .utils import REDACTED, is_sensitive, redact_text, truncate
 
 MAX_SQL_LENGTH = 5000
 MAX_PARAMETERS = 100
@@ -33,7 +33,10 @@ class QueryCapture:
 
         call = recording.start_call("sql", truncate(statement.strip(), MAX_SQL_LENGTH))
         if self.capture_parameters and parameters:
-            call.detail["parameters"] = describe_parameters(parameters[0] if many else parameters)
+            call.detail["parameters"] = describe_parameters(
+                parameters[0] if many else parameters,
+                names=getattr(context.compiled, "positiontup", None),
+            )
         if many:
             call.detail["parameter_sets"] = len(parameters)
         context._radar_call = (recording, call)
@@ -53,7 +56,12 @@ class QueryCapture:
             recording.finish_call(call, error=type(error.original_exception).__name__)
 
 
-def describe_parameters(parameters: Any) -> Union[Dict[str, str], List[str]]:
+def describe_parameters(
+    parameters: Any, names: Optional[List[str]] = None
+) -> Union[Dict[str, str], List[str]]:
+    """Describe the values, without the ones whose names give them away as secrets."""
+    if names and len(names) == len(parameters) and not isinstance(parameters, dict):
+        parameters = dict(zip(names, parameters))
     if isinstance(parameters, dict):
         return {
             str(name): REDACTED if is_sensitive(str(name)) else describe_value(value)
@@ -62,7 +70,7 @@ def describe_parameters(parameters: Any) -> Union[Dict[str, str], List[str]]:
     return [describe_value(value) for value in parameters[:MAX_PARAMETERS]]
 
 
-def describe_value(value: Optional[Any]) -> str:
+def describe_value(value: Any) -> str:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<{len(value)} bytes>"
-    return truncate(str(value), MAX_PARAMETER_LENGTH)
+    return redact_text(truncate(value, MAX_PARAMETER_LENGTH))

@@ -8,7 +8,7 @@ import asyncio
 import re
 import uuid
 from typing import Any, Dict, Optional
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, urlsplit
 
 from starlette.requests import Request
 from starlette.types import Message, Scope
@@ -26,12 +26,19 @@ class NotReplayable(Exception):
     """The message tells the person who asked for the replay why there is none."""
 
 
+class ReplayTimeout(Exception):
+    pass
+
+
 async def replay(captured: CapturedRequest, caller: Request) -> Dict[str, Any]:
     """Run the captured request through the app that serves ``caller``."""
-    if len(captured.url) >= MAX_URL_LENGTH or _INCOMPLETE_BODY.search(captured.body or ""):
+    text = captured.body or ""
+    if len(captured.url) >= MAX_URL_LENGTH or _INCOMPLETE_BODY.search(text):
         raise NotReplayable("The request was not stored in full, so it cannot be sent again.")
+    if REDACTED in text or REDACTED in captured.url:
+        raise NotReplayable("Secrets were removed from this request, so it cannot be sent again.")
 
-    body = (captured.body or "").encode()
+    body = text.encode()
     status_code: Optional[int] = None
     body_sent = False
     response_complete = asyncio.Event()
@@ -55,7 +62,7 @@ async def replay(captured: CapturedRequest, caller: Request) -> Dict[str, Any]:
     try:
         await asyncio.wait_for(caller.app(scope, receive, send), REPLAY_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
-        raise NotReplayable(f"The replay took longer than {REPLAY_TIMEOUT_SECONDS} seconds.")
+        raise ReplayTimeout(f"The replay took longer than {REPLAY_TIMEOUT_SECONDS} seconds.")
     except Exception:  # the middleware has recorded it, like for any other request
         status_code = status_code or 500
     return {"request_id": scope["radar_request_id"], "status_code": status_code}
@@ -65,12 +72,9 @@ def _scope(captured: CapturedRequest, caller: Request, content_length: int) -> S
     url = urlsplit(str(captured.url))
     headers = [("host", url.netloc), ("content-length", str(content_length))]
     for name, value in (captured.headers or {}).items():
-        if name in _NOT_REPLAYED:
-            continue
-        if REDACTED in value:
-            # Secrets are never stored. The person replaying uses their own, or none.
-            value = caller.headers.get(name)
-        if value is not None:
+        # Credentials are not stored, and the caller's own must not take their place:
+        # anyone can send the app a request and wait for an admin to replay it.
+        if name not in _NOT_REPLAYED and REDACTED not in value:
             headers.append((name, value))
 
     return {
@@ -79,8 +83,8 @@ def _scope(captured: CapturedRequest, caller: Request, content_length: int) -> S
         "http_version": "1.1",
         "method": captured.method,
         "scheme": url.scheme,
-        "path": unquote(url.path),
-        "raw_path": url.path.encode(),
+        "path": captured.path,
+        "raw_path": quote(str(captured.path)).encode(),
         "query_string": url.query.encode(),
         "root_path": caller.scope.get("root_path", ""),
         "headers": [(name.encode("latin-1"), value.encode("latin-1")) for name, value in headers],

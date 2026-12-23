@@ -1,10 +1,9 @@
 """Records HTTP requests and responses."""
 
 import linecache
-import re
 import traceback
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 import anyio
 from starlette.concurrency import run_in_threadpool
@@ -13,12 +12,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .models import MAX_URL_LENGTH, CapturedCall, CapturedException, CapturedRequest
 from .recording import Recording, app_path, current_recording
-from .utils import decode_headers, redact_text, redact_values
+from .utils import decode_headers, hide_sql_parameters, redact_text, redact_values
 
 LINES_AROUND = 4  # of code shown around the failing line
 
 _TEXT_TYPES = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded", "graphql")
-_SQL_PARAMETERS = re.compile(r"\[parameters: .*\]")
 
 
 class CapturedBody:
@@ -134,14 +132,15 @@ class CapturedExchange:
         connection = HTTPConnection(self.scope)
         headers = decode_headers(self.scope["headers"])
         query = self.scope.get("query_string", b"").decode("latin-1")
+        url = f"{connection.url.scheme}://{connection.url.netloc}{quote(self.path)}"
         return CapturedRequest(
             request_id=self.recording.request_id,
             trace_id=headers.get("x-trace-id", "")[:64] or None,
             method=self.scope["method"][:10],
-            url=redact_text(str(connection.url))[:MAX_URL_LENGTH],
+            url=redact_text(f"{url}?{query}" if query else url)[:MAX_URL_LENGTH],
             path=self.path[:MAX_URL_LENGTH],
             route=route_template(self.scope, self.root_path),
-            query_params=redact_values(dict(parse_qsl(query))) or None,
+            query_params=redact_values(dict(parse_qsl(query)), in_url=True) or None,
             headers=redact_values(headers),
             body=self.request_body.text(headers),
             status_code=self.status_code,
@@ -195,10 +194,13 @@ class RadarMiddleware:
             exchange.recording.closed = True
 
     async def _store(self, exchange: CapturedExchange) -> None:
-        rows = exchange.take_rows()
-        if rows:
-            with anyio.CancelScope(shield=True):
-                await run_in_threadpool(self.save, rows)
+        def store() -> None:
+            rows = exchange.take_rows()
+            if rows:
+                self.save(rows)
+
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(store)
 
     def _is_excluded(self, scope: Scope) -> bool:
         path, root_path = scope["path"], scope.get("root_path", "")
@@ -232,7 +234,7 @@ def describe_exception(error: Exception, with_sql_parameters: bool) -> CapturedE
 
     def clean(text: str) -> str:
         if not with_sql_parameters:
-            text = _SQL_PARAMETERS.sub("[parameters hidden]", text)
+            text = hide_sql_parameters(text)
         return redact_text(text)
 
     # The frames before the app's first line are only the server calling it.

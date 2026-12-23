@@ -56,6 +56,7 @@ class Radar:
         self.storage_engine = storage_engine or open_default_storage(db_path)
         self.dashboard_path = dashboard_path.rstrip("/")
         self.retention_hours = retention_hours
+        self.capture_sql_bindings = capture_sql_bindings
         self.exclude_paths = [*(exclude_paths or []), self.dashboard_path, "/favicon.ico"]
         self.storage = Storage(self.storage_engine, max_requests, retention_hours)
 
@@ -109,7 +110,9 @@ class Radar:
         level: int = logging.DEBUG,
     ) -> logging.Handler:
         """Attach a handler to capture Python log records into the Radar database."""
-        handler = RadarLoggingHandler(get_session=self.get_session, level=level)
+        handler = RadarLoggingHandler(
+            self.get_session, level, with_sql_parameters=self.capture_sql_bindings
+        )
         target = logger if logger is not None else logging.getLogger()
         if target.level == logging.NOTSET or target.level > level:
             target.setLevel(level)

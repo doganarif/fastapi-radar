@@ -1,5 +1,7 @@
 """Secrets must be gone before anything is stored."""
 
+from time import perf_counter
+
 import pytest
 
 from fastapi_radar.utils import REDACTED, redact_text, redact_values
@@ -65,3 +67,30 @@ def test_values_are_removed_by_name():
     assert values.pop("accept") == "*/*"
     assert values.pop("referer") == f"http://localhost/?token={REDACTED}"
     assert set(values.values()) == {REDACTED}
+
+
+def test_url_parameters_have_more_secret_names():
+    assert redact_values({"key": "abc"}, in_url=True) == {"key": REDACTED}
+    assert redact_values({"key": "abc"}) == {"key": "abc"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "token" * 20_000 + "!",
+        '"' + "token" * 20_000,
+        '"token"' * 15_000,
+        "eyJ-" * 25_000,
+        '"token": "' * 10_000,
+        "?token" * 15_000,
+        "://a:" * 20_000,
+        "'token'" + " " * 100_000,
+        "Bearer " * 15_000,
+    ],
+)
+def test_hostile_text_takes_no_longer_than_ordinary_text(text):
+    started = perf_counter()
+    redact_text(text)
+    redact_values({text: text})
+
+    assert perf_counter() - started < 0.5

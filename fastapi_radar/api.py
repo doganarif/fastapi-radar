@@ -13,7 +13,7 @@ from . import views
 from .agent import as_curl, describe_request
 from .filters import InvalidFilter
 from .models import CapturedRequest, utcnow
-from .replay import NotReplayable, replay
+from .replay import NotReplayable, ReplayTimeout, replay
 from .storage import delete_captured_data
 
 
@@ -68,6 +68,8 @@ def create_api_router(
             return await replay(await run_in_threadpool(load), request)
         except NotReplayable as error:
             raise HTTPException(status_code=409, detail=str(error))
+        except ReplayTimeout as error:
+            raise HTTPException(status_code=504, detail=str(error))
 
     @router.get("/issues")
     def issues() -> List[Dict[str, Any]]:

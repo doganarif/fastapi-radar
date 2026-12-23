@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from fastapi_radar import Radar
 from fastapi_radar.capture import QueryCapture
 from fastapi_radar.recording import MAX_CALLS
-from fastapi_radar.utils import signature
+from fastapi_radar.utils import REDACTED, signature
 
 from .conftest import API
 
@@ -27,9 +27,26 @@ def test_query_is_recorded_with_its_parameters_and_source(app, db_engine, client
     assert call["kind"] == "sql"
     assert call["label"].startswith("SELECT name FROM users")
     assert call["source"].startswith("tests/test_calls.py:")
-    assert call["detail"]["parameters"] == ["1"]
+    assert call["detail"]["parameters"] == {"id": "1"}
     assert call["duration_ms"] >= 0
     assert call["error"] is None
+
+
+def test_secret_parameters_are_recognized_by_name(app, db_engine, client, last_request):
+    @app.post("/login")
+    def login():
+        with db_engine.connect() as connection:
+            query = text("SELECT :name, :password_hash, :url")
+            values = {"name": "Ada", "password_hash": "x9", "url": "http://a/?token=t0ps3cret"}
+            connection.execute(query, values)
+
+    client.post("/login")
+
+    assert last_request()["calls"][0]["detail"]["parameters"] == {
+        "name": "Ada",
+        "password_hash": REDACTED,
+        "url": f"http://a/?token={REDACTED}",
+    }
 
 
 def test_parameters_can_be_left_out(app, db_engine, storage_engine):

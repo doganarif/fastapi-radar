@@ -96,13 +96,25 @@ def test_replay_sends_the_body_and_the_callers_address(client, replay_last):
     assert '"client":"testclient"' in replayed["response_body"]
 
 
-@pytest.mark.parametrize(
-    "own, sent", [({"authorization": "Bearer mine"}, '"Bearer mine"'), ({}, "null")]
-)
-def test_replay_uses_the_callers_credentials_not_the_redacted_ones(client, replay_last, own, sent):
-    client.get("/echo", headers={"authorization": "Bearer original"})
+def test_replay_carries_no_credentials(client, replay_last):
+    """An admin who replays a stranger's request must not lend it their login."""
+    client.get("/echo", headers={"authorization": "Bearer original", "cookie": "session=1"})
 
-    assert f'"caller":{sent}' in replay_last(headers=own)["response_body"]
+    mine = {"authorization": "Bearer admin", "cookie": "session=admin"}
+    assert '"caller":null' in replay_last(headers=mine)["response_body"]
+
+
+def test_replay_takes_the_same_path(app, client, replay_last):
+    @app.get("/files/{name:path}")
+    def file(name: str):
+        return {"served": name}
+
+    # The test client decodes paths twice, so this arrives as a%2e?b c.
+    client.get("/files/a%25252e%3Fb%20c?x=1")
+
+    replayed = replay_last()
+    assert '"served":"a%2e?b c"' in replayed["response_body"]
+    assert replayed["query_params"] == {"x": "1"}
 
 
 def test_replay_reports_an_endpoint_that_raises(app, client, replay_last):
@@ -125,13 +137,23 @@ def test_replay_of_a_stream_ends(app, client, replay_last):
     assert replay_last()["status_code"] == 200
 
 
-def test_a_request_that_was_cut_is_not_replayed(client, requests_seen):
-    client.post("/echo", content="x" * 20000)
+@pytest.mark.parametrize(
+    "url, content, reason",
+    [
+        ("/echo", "x" * 20000, "not stored in full"),
+        ("/echo", '{"password": "hunter2"}', "Secrets were removed"),
+        ("/echo?token=abc", "", "Secrets were removed"),
+    ],
+)
+def test_a_request_that_is_not_complete_is_not_replayed(
+    client, requests_seen, url, content, reason
+):
+    client.post(url, content=content)
 
     response = client.post(f"{API}/requests/{requests_seen()[0]['request_id']}/replay")
 
     assert response.status_code == 409
-    assert "not stored in full" in response.json()["detail"]
+    assert reason in response.json()["detail"]
 
 
 def test_curl_export_never_reads_a_file(client, curl):

@@ -4,6 +4,7 @@ import logging
 
 import pytest
 
+from fastapi_radar import Radar
 from fastapi_radar.models import CapturedLog
 
 
@@ -106,3 +107,15 @@ def test_storage_failure_does_not_reach_the_app(radar, logger, capsys):
     logger.info("still running")
 
     assert "Traceback" in capsys.readouterr().err  # logging's own error report
+
+
+def test_sql_parameters_are_left_out_when_asked(app, storage_engine):
+    radar = Radar(app, storage_engine=storage_engine, capture_sql_bindings=False)
+    radar.create_tables()
+    logger = logging.getLogger("shop.sql")
+    handler = radar.attach_logger(logger)
+    logger.info("failed [parameters: ('private',)]")
+    logger.removeHandler(handler)
+
+    with radar.get_session() as session:
+        assert session.query(CapturedLog).one().message == "failed [parameters hidden]"
