@@ -27,6 +27,10 @@ SECRET = "s3cr3t-value"
         f"session eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{SECRET}",
         '{"card_number": 4242424242424242, "cvv": 123}',
         f'{{"api_keys": ["a", "{SECRET}"]}}',
+        f'{{"api_keys": ["a]", "{SECRET}"]}}',
+        f'{{"api_keys": [["a"], "{SECRET}"]}}',
+        f'{{"api_keys": ["a", "{SECRET}',
+        f'{{"credentials": {{"user": "}}", "pass": "{SECRET}"}}}}',
         # Pairs inside the value of a harmless name
         f"https://example.com/login?next=/callback?token={SECRET}",
         f"https://example.com/login?next=%2Fcallback%3Ftoken%3D{SECRET}",
@@ -62,12 +66,13 @@ def test_ordinary_text_is_left_alone(text):
 
 def test_what_is_left_can_still_be_parsed():
     inner = json.dumps({"token": 'a"b\\', "id": 1})
-    text = json.dumps({"password": 'x\\"y\\', "inner": inner, "outer": json.dumps({"in": inner})})
+    outer = json.dumps({"in": inner})
+    text = json.dumps({"password": 'x\\"y\\', "secrets": [["]"]], "inner": inner, "outer": outer})
 
     redacted = json.loads(redact_text(text))
 
     clean = {"token": REDACTED, "id": 1}
-    assert redacted["password"] == REDACTED
+    assert redacted["password"] == redacted["secrets"] == REDACTED
     assert json.loads(redacted["inner"]) == clean
     assert json.loads(json.loads(redacted["outer"])["in"]) == clean
 
@@ -114,6 +119,8 @@ def test_url_parameters_have_more_secret_names():
         '\\\\"token\\\\": ' * 8_000,
         "?a=" * 30_000,
         '"a": "' * 20_000,
+        '"token": [' * 10_000,
+        '"token": ' + "[" * 100_000,
     ],
 )
 def test_hostile_text_takes_no_longer_than_ordinary_text(text):

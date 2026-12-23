@@ -3,7 +3,7 @@
 import hashlib
 import re
 from functools import lru_cache
-from typing import Any, Dict, Iterable, Mapping, Tuple
+from typing import Any, Dict, Iterable, Mapping, Match, Tuple
 
 REDACTED = "***REDACTED***"
 
@@ -21,7 +21,8 @@ _QUOTED_NAME = re.compile(r"""(?<!\\)(\\*["'])([\w.\-]{1,100})\1\s{0,20}:\s{0,20
 _FORM_NAME = re.compile(r"""(?:^|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=|%3D)""", re.IGNORECASE)
 _FORM_VALUE = re.compile(r"""[^&\s"'<>]*""")
 _QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
-_NUMBER_OR_LIST = re.compile(r"-?\d[\d.]*|\[[^\]]*\]?")
+_BRACKET_OR_QUOTE = re.compile(r"""[\[\]{}]|(?<!\\)(\\*)(["'])""")
+_NUMBER = re.compile(r"-?\d[\d.]*")
 _BEARER = re.compile(r"\b(Bearer)\s+[\w\-.~+/]{16,}=*", re.IGNORECASE)
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
@@ -55,11 +56,31 @@ def _redact_quoted_pairs(text: str) -> str:
 
 
 def _value_end(text: str, start: int) -> int:
-    """Where the string, number or list at ``start`` ends. Bodies may be cut in the middle."""
+    """Where the value at ``start`` ends. Bodies may be cut in the middle of one."""
     opening = _QUOTE.match(text, start)
-    if not opening:
-        value = _NUMBER_OR_LIST.match(text, start)
-        return value.end() if value else start
+    if opening:
+        return _string_end(text, opening)
+    if text[start : start + 1] not in ("[", "{"):
+        number = _NUMBER.match(text, start)
+        return number.end() if number else start
+
+    depth, position = 0, start
+    while token := _BRACKET_OR_QUOTE.search(text, position):
+        if token[0] in ("[", "{"):
+            depth += 1
+        elif token[0] in ("]", "}"):
+            depth -= 1
+            if not depth:
+                return token.end()
+        else:
+            position = _string_end(text, token)
+            continue
+        position = token.end()
+    return len(text)
+
+
+def _string_end(text: str, opening: Match[str]) -> int:
+    """Where the string that begins with the quote ``opening`` ends."""
     depth = len(opening[1])
     for quote in _QUOTE.finditer(text, opening.end()):
         backslashes = len(quote[1])
