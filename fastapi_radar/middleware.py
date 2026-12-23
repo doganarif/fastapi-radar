@@ -1,8 +1,11 @@
 """Records HTTP requests and responses."""
 
 import linecache
+import logging
+import re
 import traceback
-from typing import Any, Callable, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from urllib.parse import parse_qsl, quote
 
 import anyio
@@ -14,8 +17,11 @@ from .models import MAX_URL_LENGTH, CapturedCall, CapturedException, CapturedReq
 from .recording import Recording, app_path, current_recording
 from .utils import decode_headers, hide_sql_parameters, redact_text, redact_values
 
+logger = logging.getLogger("fastapi_radar")
+
 LINES_AROUND = 4  # of code shown around the failing line
 
+_HOST = re.compile(r"([\w.\-]+|\[[\da-fA-F:.]+\])(:\d{1,5})?")
 _TEXT_TYPES = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded", "graphql")
 
 
@@ -97,8 +103,8 @@ class CapturedExchange:
         """The rows that have not been stored yet."""
         rows: List[Any] = []
         if not self._request_stored:
-            self._request_stored = True
             rows.append(self._request_row())
+            self._request_stored = True
 
         recording = self.recording
         for call in recording.calls:
@@ -132,7 +138,7 @@ class CapturedExchange:
         connection = HTTPConnection(self.scope)
         headers = decode_headers(self.scope["headers"])
         query = self.scope.get("query_string", b"").decode("latin-1")
-        url = f"{connection.url.scheme}://{connection.url.netloc}{quote(self.path)}"
+        url = f"{base_url(self.scope, headers)}{quote(self.path)}"
         return CapturedRequest(
             request_id=self.recording.request_id,
             trace_id=headers.get("x-trace-id", "")[:64] or None,
@@ -185,7 +191,8 @@ class RadarMiddleware:
         try:
             await self.app(scope, exchange.receive, send_and_store)
         except Exception as error:
-            exchange.fail(error, self.with_sql_parameters)
+            with recording_errors_logged():
+                exchange.fail(error, self.with_sql_parameters)
             raise
         finally:
             current_recording.reset(token)
@@ -195,9 +202,10 @@ class RadarMiddleware:
 
     async def _store(self, exchange: CapturedExchange) -> None:
         def store() -> None:
-            rows = exchange.take_rows()
-            if rows:
-                self.save(rows)
+            with recording_errors_logged():
+                rows = exchange.take_rows()
+                if rows:
+                    self.save(rows)
 
         with anyio.CancelScope(shield=True):
             await run_in_threadpool(store)
@@ -210,6 +218,25 @@ class RadarMiddleware:
         return path.startswith(f"{root_path}/") and path[len(root_path) :].startswith(
             self.exclude_paths
         )
+
+
+@contextmanager
+def recording_errors_logged() -> Iterator[None]:
+    """Whatever goes wrong in Radar, the app must answer as if it was not there."""
+    try:
+        yield
+    except Exception as error:
+        logger.warning("Could not record a request: %s", type(error).__name__)
+
+
+def base_url(scope: Scope, headers: Dict[str, str]) -> str:
+    """The scheme and host of a request. The client can send anything as the host."""
+    host = headers.get("host", "")
+    if not _HOST.fullmatch(host):
+        name, port = scope.get("server") or ("localhost", None)
+        host = f"[{name}]" if ":" in name else name
+        host = f"{host}:{port}" if port else host
+    return f"{scope.get('scheme', 'http')}://{host}"
 
 
 def route_template(scope: Scope, root_path: str) -> Optional[str]:

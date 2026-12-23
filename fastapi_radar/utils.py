@@ -3,7 +3,7 @@
 import hashlib
 import re
 from functools import lru_cache
-from typing import Any, Dict, Iterable, Mapping, Match, Tuple
+from typing import Any, Dict, Iterable, Mapping, Tuple
 
 REDACTED = "***REDACTED***"
 
@@ -16,12 +16,12 @@ _SECRET_WORDS = re.compile(
 _SECRET_NAMES = {"auth", "cvv", "cvc", "otp", "pin", "ssn"}
 _SECRET_NAMES_IN_URLS = {"key", "sig"}  # too common as names in JSON
 
-# The closing quote may be missing: bodies are cut at max_body_size.
-_QUOTED_PAIR = re.compile(
-    r"""(["'])([\w.\-]{1,100})\1(\s{0,20}:\s{0,20})"""
-    r"""(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|-?\d[\d.]*)"""
-)
-_FORM_PAIR = re.compile(r"""(^|[?&])([\w.\-]{1,100})=[^&\s"'<>]+""")
+# JSON inside a JSON string has backslashes in front of its quotes.
+_QUOTED_NAME = re.compile(r"""(?<!\\)(\\*["'])([\w.\-]{1,100})\1\s{0,20}:\s{0,20}""")
+_FORM_NAME = re.compile(r"""(?:^|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=|%3D)""", re.IGNORECASE)
+_FORM_VALUE = re.compile(r"""[^&\s"'<>]*""")
+_QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
+_NUMBER_OR_LIST = re.compile(r"-?\d[\d.]*|\[[^\]]*\]?")
 _BEARER = re.compile(r"\b(Bearer)\s+[\w\-.~+/]{16,}=*", re.IGNORECASE)
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
@@ -36,19 +36,49 @@ def is_sensitive(name: str, in_url: bool = False) -> bool:
 
 def redact_text(text: str) -> str:
     """Remove secrets from a body, URL, log message or traceback."""
-
-    def quoted(pair: Match[str]) -> str:
-        quote, name, colon = pair[1], pair[2], pair[3]
-        if not is_sensitive(name):
-            return pair[0]
-        return f"{quote}{name}{quote}{colon}{quote}{REDACTED}{quote}"
-
-    def form(pair: Match[str]) -> str:
-        return f"{pair[1]}{pair[2]}={REDACTED}" if is_sensitive(pair[2], in_url=True) else pair[0]
-
-    text = _FORM_PAIR.sub(form, _QUOTED_PAIR.sub(quoted, text))
+    text = _redact_form_pairs(_redact_quoted_pairs(text))
     text = _JWT.sub(REDACTED, _BEARER.sub(rf"\1 {REDACTED}", text))
     return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
+
+
+def _redact_quoted_pairs(text: str) -> str:
+    """Remove secrets from JSON and from printed dictionaries, also when they are nested."""
+    parts, done, position = [], 0, 0
+    while name := _QUOTED_NAME.search(text, position):
+        position = name.end()
+        if is_sensitive(name[2]):
+            end = _value_end(text, position)
+            if end > position:
+                parts += [text[done:position], name[1], REDACTED, name[1]]
+                position = done = end
+    return "".join([*parts, text[done:]])
+
+
+def _value_end(text: str, start: int) -> int:
+    """Where the string, number or list at ``start`` ends. Bodies may be cut in the middle."""
+    opening = _QUOTE.match(text, start)
+    if not opening:
+        value = _NUMBER_OR_LIST.match(text, start)
+        return value.end() if value else start
+    depth = len(opening[1])
+    for quote in _QUOTE.finditer(text, opening.end()):
+        backslashes = len(quote[1])
+        # Any more backslashes than these mean that the quote belongs to the value.
+        if quote[2] == opening[2] and backslashes % (2 * depth + 2) <= depth:
+            return quote.end() if backslashes >= depth else quote.start()
+    return len(text)
+
+
+def _redact_form_pairs(text: str) -> str:
+    parts, done, position = [], 0, 0
+    while name := _FORM_NAME.search(text, position):
+        position = name.end()
+        if is_sensitive(name[1], in_url=True):
+            value = _FORM_VALUE.match(text, position)
+            if value and value[0]:
+                parts += [text[done:position], REDACTED]
+                position = done = value.end()
+    return "".join([*parts, text[done:]])
 
 
 def redact_values(values: Mapping[str, str], in_url: bool = False) -> Dict[str, str]:

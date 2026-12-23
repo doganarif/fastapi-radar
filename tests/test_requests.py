@@ -165,3 +165,21 @@ def test_dashboard_is_not_recorded_behind_a_proxy(app, radar, proxy_strips_prefi
 
     assert client.get(f"{prefix}{API}/requests").json()["items"] == []
     assert client.get(f"{prefix}{API}/requests").json()["items"] == []
+
+
+@pytest.mark.parametrize("host", ["[::1", "a b", "evil.com/path?x=", ""])
+def test_a_malformed_host_is_recorded_like_any_other(client, last_request, host):
+    assert client.get("/", headers={"host": host}).status_code != 500
+
+    assert last_request()["url"].startswith("http://testserver:80/")
+
+
+def test_the_app_answers_when_recording_fails(client, monkeypatch, caplog):
+    def fail(*_):
+        raise RuntimeError("private details")
+
+    monkeypatch.setattr("fastapi_radar.middleware.client_ip", fail)
+
+    assert client.get("/").status_code != 500
+    assert "Could not record a request: RuntimeError" in caplog.text
+    assert "private details" not in caplog.text

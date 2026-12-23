@@ -1,5 +1,6 @@
 """Secrets must be gone before anything is stored."""
 
+import json
 from time import perf_counter
 
 import pytest
@@ -25,6 +26,16 @@ SECRET = "s3cr3t-value"
         f"Authorization: Bearer {SECRET}{SECRET}",
         f"session eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{SECRET}",
         '{"card_number": 4242424242424242, "cvv": 123}',
+        f'{{"api_keys": ["a", "{SECRET}"]}}',
+        # Pairs inside the value of a harmless name
+        f"https://example.com/login?next=/callback?token={SECRET}",
+        f"https://example.com/login?next=%2Fcallback%3Ftoken%3D{SECRET}",
+        f'{{"payload": "{{\\"token\\": \\"{SECRET}\\", \\"id\\": 1}}"}}',
+        f'{{"payload": "{{\\"a\\": \\"x\\\\\\\\\\", \\"token\\": \\"{SECRET}\\"}}"}}',
+        f"{{\"message\": \"sent {{'token': '{SECRET}'}}\"}}",
+        f'{{"query": "token={SECRET}&page=1"}}',
+        # A value that ends with a backslash
+        f'{{"password": "C:\\\\", "token": "{SECRET}"}}',
     ],
 )
 def test_secrets_are_removed(text):
@@ -47,6 +58,18 @@ def test_secrets_are_removed(text):
 )
 def test_ordinary_text_is_left_alone(text):
     assert redact_text(text) == text
+
+
+def test_what_is_left_can_still_be_parsed():
+    inner = json.dumps({"token": 'a"b\\', "id": 1})
+    text = json.dumps({"password": 'x\\"y\\', "inner": inner, "outer": json.dumps({"in": inner})})
+
+    redacted = json.loads(redact_text(text))
+
+    clean = {"token": REDACTED, "id": 1}
+    assert redacted["password"] == REDACTED
+    assert json.loads(redacted["inner"]) == clean
+    assert json.loads(json.loads(redacted["outer"])["in"]) == clean
 
 
 def test_values_are_removed_by_name():
@@ -86,6 +109,11 @@ def test_url_parameters_have_more_secret_names():
         "://a:" * 20_000,
         "'token'" + " " * 100_000,
         "Bearer " * 15_000,
+        "\\" * 100_000,
+        '\\"' * 50_000,
+        '\\\\"token\\\\": ' * 8_000,
+        "?a=" * 30_000,
+        '"a": "' * 20_000,
     ],
 )
 def test_hostile_text_takes_no_longer_than_ordinary_text(text):
