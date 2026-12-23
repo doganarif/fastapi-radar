@@ -23,12 +23,12 @@ _QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
 _BRACKET_OR_QUOTE = re.compile(r"""[\[\]{}]|(?<!\\)(\\*)(["'])""")
 _AFTER_STRING = re.compile(r"""[\s,:;&)}\]"'\\]|\Z""")
 _NUMBER = re.compile(r"-?\d[\d.]*(?![\w\-])")
-# "name": anything, or ("name", "value")
+# "name": anything, or ("name", "value"), or [b"name", b"value"]
 _FIELD = re.compile(
     r"""(?<!\\)(\\*["'])([\w.\-]{1,100})\1\s{0,20}"""
     r"""(?::\s{0,20}(?:b(?=["']))?|(,)\s{0,20}(?:b(?=["'])|(?=\\*["'])))"""
 )
-_OPENS_PAIR = re.compile(r".?\(b?", re.DOTALL)
+_OPENS_PAIR = re.compile(r".?\(|[(\[]b", re.DOTALL)
 # What follows the quote at the end of a text such as "Your password:" in JSON or a printed list
 _NEXT_ITEM = (
     r"""["']?\s{0,40}"""
@@ -47,12 +47,10 @@ _WRONG_FIELD = re.compile(
 )
 _WRONG_VALUE = re.compile(r"""(?<!\\)(\\*["'])input\1:\s?|\binput_value=""")
 _QUOTE_CHARACTER = re.compile(r"""["']""")
+_JSON_QUOTE = re.compile(r'(?<!\\)"')
 _WORD = re.compile(r"[\w\-]+")
 _TAG = re.compile(r"<([\w.\-:]{1,100})(?:\s[^<>]{0,500})?>")
 _CLOSING_TAG = re.compile(r"</([\w.\-:]{1,100})>")
-_CUT_ELEMENT = re.compile(
-    r"(<(?:[\w.\-]{1,100}:)?([\w.\-]{1,100})(?:\s[^<>]{0,500})?>(?:<!\[CDATA\[)?)[^<]+\Z"
-)
 _FORM_NAME = re.compile(
     r"""(?:^|([\s(\[,;]|\\n)|[?&#"']|%3F|%26|%5B)([\w.\-]{1,100})(?:\]|%5D)?(?:=(?!=)|%3D)""",
     re.IGNORECASE,
@@ -84,8 +82,10 @@ def is_sensitive(name: str, in_url: bool = False) -> bool:
     return known or (in_url and name.lower() in _SECRET_NAMES_IN_URLS)
 
 
-def redact_text(text: str) -> str:
+def redact_text(text: str, is_cut: bool = False) -> str:
     """Remove secrets from a body, URL, log message or traceback."""
+    if is_cut:
+        text = _without_cut_element(text)
     for find_secrets in (_fields, _wrong_values, _assignments, _tag_contents, _form_values):
         parts, done = [], 0
         for start, end, replacement in find_secrets(text):
@@ -99,16 +99,26 @@ def redact_text(text: str) -> str:
     return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
 
 
-def redact_markup(text: str) -> str:
+def redact_markup(text: str, is_cut: bool = False) -> str:
     """Remove secrets from HTML or XML, where quotes and brackets may be written as &#x27;."""
-    cut = _CUT_ELEMENT.search(text)
-    if cut and is_sensitive(cut[2]):
-        text = f"{text[:cut.end(1)]}{REDACTED}"
-    text = redact_text(text)
+    text = redact_text(text, is_cut)
     # Only after that: an unescaped quote or bracket looks like the end of a value.
     plain = html.unescape(text)
-    redacted = redact_text(plain)
+    redacted = redact_text(plain, is_cut)
     return text if redacted == plain else redacted
+
+
+def _without_cut_element(text: str) -> str:
+    """Remove what follows ``<password>`` if the text was cut before ``</password>``."""
+    # In JSON, the element must be in the string that was cut.
+    quotes = _JSON_QUOTE.finditer(text) if text.lstrip()[:1] in ("{", "[") else ()
+    last_quote = max((quote.start() for quote in quotes), default=-1)
+    last_closing = _last_closing_tags(text)
+    for tag in _TAG.finditer(text):
+        start = tag.end()
+        if start > max(last_quote, last_closing.get(tag[1], -1)) and _holds_secret(tag):
+            return f"{text[:start]}{REDACTED}"
+    return text
 
 
 def _fields(text: str) -> Iterator[Secret]:
@@ -205,15 +215,21 @@ def _wrong_values(text: str) -> Iterator[Secret]:
 
 def _tag_contents(text: str) -> Iterator[Secret]:
     """What is between ``<password>`` and ``</password>``."""
-    last_closing = {tag[1]: tag.start() for tag in _CLOSING_TAG.finditer(text)}
+    last_closing = _last_closing_tags(text)
     done = 0
     for tag in _TAG.finditer(text):
         start = tag.end()
-        if start < done or not is_sensitive(tag[1].rpartition(":")[2]):
-            continue
-        if last_closing.get(tag[1], -1) > start:
+        if start >= done and last_closing.get(tag[1], -1) > start and _holds_secret(tag):
             done = text.index(f"</{tag[1]}>", start)
             yield start, done, REDACTED
+
+
+def _last_closing_tags(text: str) -> Dict[str, int]:
+    return {tag[1]: tag.start() for tag in _CLOSING_TAG.finditer(text)}
+
+
+def _holds_secret(tag: Match[str]) -> bool:
+    return is_sensitive(tag[1].rpartition(":")[2]) and not tag[0].endswith("/>")
 
 
 def _form_values(text: str) -> Iterator[Secret]:

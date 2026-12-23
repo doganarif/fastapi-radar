@@ -60,8 +60,9 @@ class CapturedBody:
 
         body = b"".join(self._chunks).decode("utf-8", errors="ignore")
         is_markup = "html" in content_type or "xml" in content_type
-        body = redact_markup(body) if is_markup else redact_text(body)
-        if self.size > self._kept:
+        is_cut = self.size > self._kept
+        body = redact_markup(body, is_cut) if is_markup else redact_text(body, is_cut)
+        if is_cut:
             body += f"... [truncated {self.size - self._kept} bytes]"
         return body
 

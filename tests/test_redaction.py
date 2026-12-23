@@ -5,6 +5,7 @@ from time import perf_counter
 
 import pytest
 
+from fastapi_radar.capture import MAX_PARAMETER_LENGTH, describe_value
 from fastapi_radar.utils import (
     REDACTED,
     hide_sql_parameters,
@@ -62,6 +63,7 @@ SECRET = "s3cr3t-value"
         # Bytes, as in a printed ASGI scope
         f"{{'password': b'{SECRET}'}}",
         f"[(b'host', b'localhost'), (b'cookie', b'session={SECRET}')]",
+        f"[[b'host', b'localhost'], [b'cookie', b'session={SECRET}']]",
         f"FormData([('name', 'Ada'), ('password', '{SECRET}')])",
         # Connection strings, fragments and nested form fields
         f"Server=db;UID=sa;PWD={SECRET};",
@@ -185,13 +187,39 @@ def test_values_are_removed_by_name():
         f'<user password="a&quot;{SECRET}" />',
         f'<user password=", {SECRET}" />',
         f"<password>a&lt;/password&gt;{SECRET}</password>",
-        f"<p>&#x27;token&#x27;: &#x27;x&#x27;</p><password>a&lt;b {SECRET}",
-        f"<user><password>{SECRET}",  # cut at max_body_size
-        f"<user><wsse:Password><![CDATA[{SECRET}",
     ],
 )
 def test_secrets_are_removed_from_markup(text):
     assert SECRET not in redact_markup(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"<user><password>{SECRET}",
+        f"<user><password>{SECRET}</passw",
+        f"<user><wsse:Password><![CDATA[a<b{SECRET}",
+        f"<user><password><value type='text'>{SECRET}</value>",
+        f"<p>&#x27;token&#x27;: &#x27;x&#x27;</p><password>a&lt;b {SECRET}",
+        f"<message>&lt;password&gt;{SECRET}",
+        f'{{"id": 1, "xml": "<password><value type=\\"text\\">{SECRET}',
+        f'INSERT INTO messages VALUES (\'<password type="text"><value lang="en">{SECRET}',
+    ],
+)
+def test_secrets_are_removed_from_elements_without_an_end(text):
+    assert SECRET not in redact_markup(text, is_cut=True)
+
+
+def test_placeholders_do_not_look_like_elements_without_an_end():
+    text = '{"description": "Send Bearer <token>", "id": 1, "name": "ab'
+
+    assert redact_text(text, is_cut=True) == text
+
+
+def test_long_parameters_are_cut_before_secrets_are_looked_for():
+    document = f"<user><password>{SECRET}{'x' * MAX_PARAMETER_LENGTH}</password></user>"
+
+    assert describe_value(document) == f"<user><password>{REDACTED}"
 
 
 def test_ordinary_markup_is_left_alone():
@@ -277,7 +305,7 @@ def test_url_parameters_have_more_secret_names():
 )
 def test_hostile_text_takes_no_longer_than_ordinary_text(text):
     started = perf_counter()
-    redact_markup(text)
+    redact_markup(text, is_cut=True)
     redact_values({text: text})
     hide_sql_parameters(text)
 

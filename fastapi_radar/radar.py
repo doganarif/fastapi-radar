@@ -54,13 +54,12 @@ class Radar:
 
         self.app = app
         self.db_engine = db_engine
+        self.storage_engine = storage_engine or open_default_storage(db_path)
         self.dashboard_path = dashboard_path.rstrip("/")
         self.retention_hours = retention_hours
         self.capture_sql_bindings = capture_sql_bindings
         self.exclude_paths = [*(exclude_paths or []), self.dashboard_path, "/favicon.ico"]
-        self.storage = Storage(
-            storage_engine or open_default_storage(db_path), max_requests, retention_hours
-        )
+        self.storage = Storage(self.storage_engine, max_requests, retention_hours)
 
         app.add_middleware(
             RadarMiddleware,
@@ -119,10 +118,6 @@ class Radar:
                 app.exception_handlers = handlers
 
         app.build_middleware_stack = build_watched_stack  # type: ignore[method-assign]
-
-    @property
-    def storage_engine(self) -> Engine:
-        return self.storage.engine
 
     def get_session(self) -> AbstractContextManager[Session]:
         """Get a database session for radar storage."""

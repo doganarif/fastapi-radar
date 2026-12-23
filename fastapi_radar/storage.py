@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
@@ -57,8 +57,7 @@ class Storage:
                 "Using in-memory database, whose data only this process can show.",
                 UserWarning,
             )
-            self.engine = open_duckdb(":memory:")
-            self._session_factory.configure(bind=self.engine)
+            _keep_in_memory(self.engine)
             create_tables(self.engine)
 
     @contextmanager
@@ -185,10 +184,26 @@ def create_duckdb_engine(storage_url: str, **engine_options: Any) -> Engine:
     """
     url = make_url(storage_url)
     if url.database in (None, "", ":memory:"):
-        url = url.set(database=f":memory:radar_{uuid.uuid4().hex}")
+        url = url.set(database=_new_memory_database())
 
     # Unlimited overflow: waiting for a free connection would hold up a request.
     return create_engine(url, poolclass=QueuePool, max_overflow=-1, **engine_options)
+
+
+def _new_memory_database() -> str:
+    return f":memory:radar_{uuid.uuid4().hex}"
+
+
+def _keep_in_memory(engine: Engine) -> None:
+    """Let a DuckDB engine open a database in memory from now on.
+
+    A new engine would do the same, but duckdb-engine cannot create one in a forked process.
+    """
+    database = _new_memory_database()
+
+    @event.listens_for(engine, "do_connect")
+    def use_memory(dialect: Any, record: Any, args: Any, options: Dict[str, Any]) -> None:
+        options["database"] = database
 
 
 def open_default_storage(db_path: Optional[str]) -> Engine:

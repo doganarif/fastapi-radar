@@ -64,7 +64,7 @@ class QueryCapture:
 
 @lru_cache(maxsize=1024)
 def describe_statement(statement: str) -> str:
-    return redact_text(statement)
+    return redact_text(statement, is_cut=len(statement) > MAX_SQL_LENGTH)
 
 
 def describe_parameters(
@@ -93,4 +93,5 @@ def describe_parameters(
 def describe_value(value: Any) -> str:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<{len(value)} bytes>"
-    return redact_text(truncate(value, MAX_PARAMETER_LENGTH))
+    text = truncate(value, MAX_PARAMETER_LENGTH)
+    return redact_text(text, is_cut=len(text) > MAX_PARAMETER_LENGTH)
