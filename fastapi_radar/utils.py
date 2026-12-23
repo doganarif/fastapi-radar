@@ -67,7 +67,8 @@ _PRIVATE_KEY = re.compile(
     r"""(?:[^"'<>]*?-----END [A-Z ]{0,30}PRIVATE KEY-----|[^"'<>]*)"""
 )
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
-_URL_LOGIN = re.compile(r"""(://)[^/\s@?#"'<>\\]+@""")
+# user:password@ or token@, where only a password may hold characters that end a URL
+_URL_LOGIN = re.compile(r"""(://)(?:[^/\s:@"]*:[^/\s@"]+|[^/\s@?#"'<>\\]+)@""")
 _WEBHOOK = re.compile(
     r"(/bot\d{1,20}:|/services/\w{1,100}/\w{1,100}/|/webhooks/\d{1,30}/)[\w\-]{20,}"
 )
