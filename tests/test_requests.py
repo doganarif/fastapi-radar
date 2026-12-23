@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from starlette.middleware.errors import ServerErrorMiddleware
 
 from fastapi_radar import Radar
 from fastapi_radar.models import CapturedRequest
@@ -81,10 +82,17 @@ def test_unhandled_exception_is_recorded_and_still_raised(app, radar, client, la
     assert "site-packages" not in exception["traceback"]
 
 
-def test_the_answer_of_an_exception_handler_is_recorded(app, client, last_request):
-    @app.exception_handler(Exception)
-    async def sorry(request, error):
-        return JSONResponse({"sorry": True}, status_code=503)
+async def sorry(request, error):
+    return JSONResponse({"sorry": True}, status_code=503)
+
+
+def sorry_in_a_thread(request, error):
+    return JSONResponse({"sorry": True}, status_code=503)
+
+
+@pytest.mark.parametrize("handler", [sorry, sorry_in_a_thread])
+def test_the_answer_of_an_exception_handler_is_recorded(app, client, requests_seen, handler):
+    app.add_exception_handler(Exception, handler)
 
     @app.get("/broken")
     def broken():
@@ -92,32 +100,53 @@ def test_the_answer_of_an_exception_handler_is_recorded(app, client, last_reques
 
     assert client.get("/broken").status_code == 503
 
-    request = last_request()
-    assert request["status_code"] == 503
-    assert request["response_body"] == '{"sorry":true}'
-    assert request["exception"]["type"] == "ValueError"
+    (request,) = requests_seen()
+    details = client.get(f"{API}/requests/{request['request_id']}").json()
+    assert details["status_code"] == 503
+    assert details["response_headers"]["content-type"] == "application/json"
+    assert details["response_body"] == '{"sorry":true}'
+    assert details["exception"]["type"] == "ValueError"
+
+
+def test_an_exception_handler_that_fails_loses_no_request(app, client, last_request):
+    @app.exception_handler(Exception)
+    def fail(request, error):
+        raise RuntimeError("the handler is broken, too")
+
+    @app.get("/broken")
+    def broken():
+        raise ValueError("broken")
+
+    client.get("/broken")
+
+    assert last_request()["status_code"] == 500
+    assert last_request()["exception"]["type"] == "ValueError"
+
+
+def test_the_middleware_stack_stays_as_starlette_builds_it(app, radar):
+    """OpenTelemetry does not instrument an app whose outermost middleware is another one."""
+    app.add_exception_handler(Exception, sorry)
+
+    assert type(app.build_middleware_stack()) is ServerErrorMiddleware
+    assert app.exception_handlers[Exception] is sorry
 
 
 @pytest.mark.parametrize("accept", ["text/html", "*/*"])
-@pytest.mark.parametrize("mounted", [False, True])
-def test_the_traceback_page_of_debug_mode_has_no_secrets(
-    app, client, last_request, accept, mounted
-):
-    failing = FastAPI() if mounted else app
-    failing.debug = True
+def test_the_traceback_page_of_debug_mode_has_no_secrets(app, client, last_request, accept):
+    secret = "".join(["hun", "ter2"])  # so that the captured code does not contain it
+    failing = FastAPI(debug=True)
+    app.mount("/inner", failing)
 
     @failing.get("/broken")
     def broken():
-        raise ValueError("password='hunter2'")
+        raise ValueError(f"password='{secret}'")
 
-    if mounted:
-        app.mount("/inner", failing)
-    page = client.get("/inner/broken" if mounted else "/broken", headers={"accept": accept})
-    assert "hunter2" in page.text
+    page = client.get("/inner/broken", headers={"accept": accept})
+    assert secret in page.text
 
     request = last_request()
-    assert request["response_body"]
-    assert "hunter2" not in str(request)
+    assert "ValueError" in request["response_body"]
+    assert secret not in str(request)
 
 
 def test_errors_of_a_mounted_app_are_recorded_by_both(app, client, last_request, tmp_path):

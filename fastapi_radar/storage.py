@@ -4,13 +4,14 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 import threading
 import uuid
 import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine, make_url
@@ -45,6 +46,21 @@ class Storage:
         self._prune_lock = threading.Lock()
         self._saves = 0
 
+    def create_tables(self) -> None:
+        try:
+            create_tables(self.engine)
+        except DBAPIError as error:
+            if not is_used_by_another_process(error):
+                raise
+            warnings.warn(
+                f"FastAPI Radar: Another process uses '{self.engine.url.database}'. "
+                "Using in-memory database, whose data only this process can show.",
+                UserWarning,
+            )
+            self.engine = open_duckdb(":memory:")
+            self._session_factory.configure(bind=self.engine)
+            create_tables(self.engine)
+
     @contextmanager
     def session(self) -> Iterator[Session]:
         session = self._session_factory()
@@ -73,6 +89,11 @@ class Storage:
         except Exception as error:
             # The error text carries the SQL parameters, i.e. the captured body and headers.
             logger.warning("Could not store captured data: %s", type(error).__name__)
+
+    def update_request(self, request_id: str, values: Dict[str, Any]) -> None:
+        with self.session() as session:
+            session.query(CapturedRequest).filter_by(request_id=request_id).update(values)
+            session.commit()
 
     def prune(self) -> int:
         """Delete what is older than the retention period or beyond the newest max_requests."""
@@ -150,7 +171,8 @@ def create_tables(engine: Engine) -> None:
                         )
     except Exception as error:
         # With auto-reload, several processes create the tables at the same time.
-        if "already exists" not in str(error).lower() and not is_locked(error):
+        concurrent = re.search(r"already exists|\b(dead)?lock(ed)?\b", str(error), re.IGNORECASE)
+        if not concurrent or is_used_by_another_process(error):
             raise
 
 
@@ -184,35 +206,21 @@ def open_default_storage(db_path: Optional[str]) -> Engine:
             "Data will not persist between reloads.",
             UserWarning,
         )
-        return _open_duckdb(":memory:")
-
-    file = duckdb_file(db_path)
-    engine = _open_duckdb(str(file))
-    try:
-        engine.connect().close()
-    except DBAPIError as error:
-        if not is_locked(error):
-            raise
-        warnings.warn(
-            f"FastAPI Radar: Another process uses '{file}'. "
-            "Using in-memory database, whose data only this process can show.",
-            UserWarning,
-        )
-        return _open_duckdb(":memory:")
-    return engine
+        return open_duckdb(":memory:")
+    return open_duckdb(str(duckdb_file(db_path)))
 
 
-def _open_duckdb(database: str) -> Engine:
+def open_duckdb(database: str) -> Engine:
     return create_duckdb_engine(
         f"duckdb:///{database}",
         connect_args={"read_only": False, "config": {"memory_limit": "500mb"}},
     )
 
 
-def is_locked(error: Exception) -> bool:
-    """Whether a database file could not be opened because another process has it open."""
-    message = str(error).lower()
-    return "lock" in message or "used by another process" in message
+def is_used_by_another_process(error: Exception) -> bool:
+    """Whether a DuckDB file could not be opened because another process has it open."""
+    message = str(error)
+    return "Could not set lock" in message or "used by another process" in message
 
 
 def duckdb_file(db_path: Optional[str]) -> Path:

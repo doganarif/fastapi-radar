@@ -131,6 +131,7 @@ def test_executemany_is_one_call(app, db_engine, client, last_request):
         lambda session: session.execute(insert(Account), ACCOUNTS),
         lambda session: session.scalars(insert(Account).returning(Account.id), ACCOUNTS).all(),
         lambda session: session.scalars(UPSERT.returning(Account.id), ACCOUNTS).all(),
+        lambda session: [session.execute(UPSERT, [account]) for account in ACCOUNTS],
     ],
 )
 def test_every_way_to_insert_rows_works_and_hides_secrets(

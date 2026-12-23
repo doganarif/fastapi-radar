@@ -10,6 +10,7 @@ import pytest
 from fastapi import Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from fastapi_radar import Radar, storage
@@ -217,14 +218,21 @@ def test_a_file_another_process_uses_is_left_to_it(app, tmp_path):
         [sys.executable, "-c", program, file], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as other:
         other.stdout.readline()
+        radar = Radar(app, db_path=str(tmp_path))
         with pytest.warns(UserWarning, match="Another process uses"):
-            radar = Radar(app, db_path=str(tmp_path))
+            radar.create_tables()
         other.communicate(b"\n")
 
-    radar.create_tables()
     client = TestClient(app)
     client.get("/")
     assert len(client.get(f"{API}/requests").json()["items"]) == 1
+
+
+def test_a_damaged_file_is_reported(app, tmp_path):
+    (tmp_path / "radar.duckdb").write_bytes(b"no database, but a block of text" * 1000)
+
+    with pytest.raises(DBAPIError):
+        Radar(app, db_path=str(tmp_path)).create_tables()
 
 
 def test_reload_worker_keeps_data_in_memory(app, monkeypatch):

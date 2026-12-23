@@ -183,13 +183,19 @@ export function query(path: string, params: Record<string, string | number | und
     : path;
 }
 
-/** Run a function every so often, not while the page is hidden or `ms` is null. */
-export function useInterval(run: () => void, ms: number | null): void {
-  const latest = useRef(run);
-  latest.current = run;
+/** Run `load` every so often, one at a time, not while the page is hidden or `ms` is null. */
+function usePolling(load: () => Promise<void>, ms: number | null): void {
+  const latest = useRef(load);
+  latest.current = load;
+  const waiting = useRef(false);
   useEffect(() => {
     if (ms === null) return;
-    const timer = setInterval(() => document.hidden || latest.current(), ms);
+    const timer = setInterval(async () => {
+      if (document.hidden || waiting.current) return;
+      waiting.current = true;
+      await latest.current();
+      waiting.current = false;
+    }, ms);
     return () => clearInterval(timer);
   }, [ms]);
 }
@@ -208,17 +214,23 @@ export function useApi<Data>(path: string, refreshMs: number | null = null): Loa
   const wanted = useRef(path);
   wanted.current = path;
 
-  const reload = useCallback(() => {
-    callApi<Data>(path).then(
-      (data) => wanted.current === path && setState({ path, data }),
-      (error: Error) =>
-        wanted.current === path &&
-        setState((old) => ({ path, data: old.path === path ? old.data : undefined, error })),
-    );
+  const load = useCallback(async () => {
+    try {
+      const data = await callApi<Data>(path);
+      if (wanted.current === path) setState({ path, data });
+    } catch (error) {
+      if (wanted.current !== path) return;
+      setState((old) => ({
+        path,
+        data: old.path === path ? old.data : undefined,
+        error: error as Error,
+      }));
+    }
   }, [path]);
+  const reload = useCallback(() => void load(), [load]);
 
   useEffect(reload, [reload]);
-  useInterval(reload, isRejected(state.error) ? null : refreshMs);
+  usePolling(load, isRejected(state.error) ? null : refreshMs);
   return { data: state.data, error: state.error, current: state.path === path, reload };
 }
 
@@ -262,17 +274,19 @@ export function useFeed<Item extends { id: number }>(
   const pointerMoved = useRef(0);
 
   const load = useCallback(
-    (extra: string, apply: (page: Page<Item>) => void) => {
-      callApi<Page<Item>>(url + extra).then(
-        (page) => wanted.current === url && apply(page),
-        (error: Error) => wanted.current === url && setState((old) => ({ ...old, url, error })),
-      );
+    async (extra: string, apply: (page: Page<Item>) => void) => {
+      try {
+        const page = await callApi<Page<Item>>(url + extra);
+        if (wanted.current === url) apply(page);
+      } catch (error) {
+        if (wanted.current === url) setState((old) => ({ ...old, url, error: error as Error }));
+      }
     },
     [url],
   );
 
   const reload = useCallback(() => {
-    load("", (page) =>
+    void load("", (page) =>
       setState({
         url,
         items: page.items,
@@ -286,12 +300,12 @@ export function useFeed<Item extends { id: number }>(
 
   const newest = state.items?.[0]?.id ?? 0;
   const settled = state.items?.[UNSETTLED_ITEMS]?.id ?? 0;
-  useInterval(
-    () => {
+  usePolling(
+    async () => {
       if (!state.items) return reload();
       // New items would move the one that someone is about to click.
       if (Date.now() - pointerMoved.current < AIMING_MS) return;
-      load(`&after_id=${settled}`, (page) => {
+      await load(`&after_id=${settled}`, (page) => {
         // The data was cleared, the app restarted, or too much happened to catch up on.
         if (page.newest_id < newest || page.has_more) return reload();
         setState((old) => {
@@ -315,7 +329,7 @@ export function useFeed<Item extends { id: number }>(
   const loadOlder = () => {
     const oldest = state.items?.at(-1);
     if (!oldest) return;
-    load(`&before_id=${oldest.id}`, (page) =>
+    void load(`&before_id=${oldest.id}`, (page) =>
       setState((old) => ({
         ...old,
         items: [...(old.items ?? []), ...page.items.filter((item) => item.id < oldest.id)],

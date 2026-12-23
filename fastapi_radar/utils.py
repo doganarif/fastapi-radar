@@ -14,7 +14,8 @@ _SECRET_WORDS = re.compile(
     r"|credit[-_]?card|card[-_]?number|cookie|authorization|signature|x[-_]auth",
     re.IGNORECASE,
 )
-_SECRET_NAMES = {"auth", "cvv", "cvc", "otp", "pin", "ssn"}
+# "crypt" is what SQLAlchemy calls the password in crypt(password, salt) of PostgreSQL.
+_SECRET_NAMES = {"auth", "crypt", "cvv", "cvc", "otp", "pin", "ssn"}
 _SECRET_NAMES_IN_URLS = {"key", "sig"}  # too common as names in JSON
 
 # JSON inside a JSON string has backslashes in front of its quotes.
@@ -22,29 +23,51 @@ _QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
 _BRACKET_OR_QUOTE = re.compile(r"""[\[\]{}]|(?<!\\)(\\*)(["'])""")
 _AFTER_STRING = re.compile(r"""[\s,:;&)}\]"'\\]|\Z""")
 _NUMBER = re.compile(r"-?\d[\d.]*(?![\w\-])")
-# "name": anything, (b"name", b"value"), or name="value" and name: 1 without quotes around the name
-_NAMED_VALUE = re.compile(
-    r"""(?<!\\)(\\*["'])(?P<quoted>[\w.\-]{1,100})\1\s{0,20}"""
-    r"""(?::\s{0,20}(?:b(?=["']))?|,\s{0,20}b(?=["']))"""
-    r"""|(?<![\w.\-<])(?P<bare>[\w.\-]{1,100})\s{0,20}[:=]\s{0,20}(?:b(?=["']))?"""
-    r"""(?=(\\*["'])|-?\d)"""
+# "name": anything, or ("name", "value")
+_FIELD = re.compile(
+    r"""(?<!\\)(\\*["'])([\w.\-]{1,100})\1\s{0,20}"""
+    r"""(?::\s{0,20}(?:b(?=["']))?|(,)\s{0,20}(?:b(?=["'])|(?=\\*["'])))"""
+)
+_OPENS_PAIR = re.compile(r".?\(b?", re.DOTALL)
+# What follows the quote at the end of a text such as "Your password:" in JSON or a printed list
+_NEXT_ITEM = (
+    r"""["']?\s{0,40}"""
+    r"""(?:[,:]\s{0,40}(?:\\*["'\[{(]|b["']|-?\d|(?:true|false|null|True|False|None)\b)"""
+    r"""|[}\])]\s{0,40}(?:[,}\])"'\\]|\Z)|\Z)"""
+)
+# name="value" and name: 1
+_ASSIGNMENT = re.compile(
+    r"""(?<![\w.\-<])([\w.\-]{1,100})\s{0,20}[:=]\s{0,20}(?:b(?=["']))?"""
+    rf"""(?=(\\*["'])(?!{_NEXT_ITEM})|-?\d)"""
 )
 # Where validation errors of FastAPI and Pydantic say which field is wrong, and what they got.
 _WRONG_FIELD = re.compile(
-    r"""(?<!\\)(\\*["'])loc\1:\s?[\[(][^\])]{0,200}|(?:^|\n|\\n)[\w.\-]{1,200}(?:\n|\\n)  """
+    r"""(?<!\\)(\\*["'])loc\1:\s?[\[(](?:[^\[\]()]|\[[^\[\]]{0,100}\]|\([^()]{0,100}\)){0,200}"""
+    r"""|(?:^|\n|\\n)[^\n\\]{1,200}(?:\n|\\n)  """
 )
 _WRONG_VALUE = re.compile(r"""(?<!\\)(\\*["'])input\1:\s?|\binput_value=""")
+_QUOTE_CHARACTER = re.compile(r"""["']""")
 _WORD = re.compile(r"[\w\-]+")
 _TAG = re.compile(r"<([\w.\-:]{1,100})(?:\s[^<>]{0,500})?>")
 _CLOSING_TAG = re.compile(r"</([\w.\-:]{1,100})>")
-_CUT_CONTENT = re.compile(r"[^<]*\Z")
-_FORM_NAME = re.compile(
-    r"""(?:^|([\s(,;])|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=(?!=)|%3D)""", re.IGNORECASE
+_CUT_ELEMENT = re.compile(
+    r"(<(?:[\w.\-]{1,100}:)?([\w.\-]{1,100})(?:\s[^<>]{0,500})?>(?:<!\[CDATA\[)?)[^<]+\Z"
 )
-_FORM_VALUE = re.compile(r"""[^&\s"'<>]*""")
+_FORM_NAME = re.compile(
+    r"""(?:^|([\s(\[,;]|\\n)|[?&#"']|%3F|%26|%5B)([\w.\-]{1,100})(?:\]|%5D)?(?:=(?!=)|%3D)""",
+    re.IGNORECASE,
+)
+_FORM_VALUE = re.compile(r"""(?:[^&\s"'<>]|["'](?=\w))*""")
 _NOT_A_VALUE = re.compile(r"\?|:\w+|%s|%\(\w+\)s|\$\d+|\{[^{}]*\}|None|True|False")
 _ATTRIBUTE = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+")
 _BEARER = re.compile(r"\b(Bearer)\s+[\w\-.~+/]{16,}=*", re.IGNORECASE)
+_AUTHORIZATION = re.compile(
+    r"\b(Authorization:\s{0,5}[\w\-]{1,20})[ \t]+[\w\-.~+/]{4,}=*", re.IGNORECASE
+)
+_PRIVATE_KEY = re.compile(
+    r"""(-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----)"""
+    r"""(?:[^"'<>]*?-----END [A-Z ]{0,30}PRIVATE KEY-----|[^"'<>]*)"""
+)
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
 _SQL_PARAMETERS = re.compile(r"\[parameters: .*")
@@ -55,27 +78,32 @@ Secret = Tuple[int, int, str]
 
 def is_sensitive(name: str, in_url: bool = False) -> bool:
     """Whether a header, field or parameter holds a secret, judged by its name."""
-    # SQLAlchemy numbers its parameters, as in pin_1 and pin__0.
-    plain_name = name.lower().rstrip("_0123456789")
+    # SQLAlchemy numbers its parameters, as in pin_1, pin_m1 and pin__1.
+    plain_name = name.lower().rstrip("0123456789_m")
     known = plain_name in _SECRET_NAMES or bool(_SECRET_WORDS.search(name))
     return known or (in_url and name.lower() in _SECRET_NAMES_IN_URLS)
 
 
 def redact_text(text: str) -> str:
     """Remove secrets from a body, URL, log message or traceback."""
-    for find_secrets in (_named_values, _wrong_values, _tag_contents, _form_values):
+    for find_secrets in (_fields, _wrong_values, _assignments, _tag_contents, _form_values):
         parts, done = [], 0
         for start, end, replacement in find_secrets(text):
             parts += [text[done:start], replacement]
             done = end
         text = "".join([*parts, text[done:]])
 
-    text = _JWT.sub(REDACTED, _BEARER.sub(rf"\1 {REDACTED}", text))
+    text = _PRIVATE_KEY.sub(rf"\1{REDACTED}", text)
+    text = _AUTHORIZATION.sub(rf"\1 {REDACTED}", _BEARER.sub(rf"\1 {REDACTED}", text))
+    text = _JWT.sub(REDACTED, text)
     return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
 
 
 def redact_markup(text: str) -> str:
     """Remove secrets from HTML or XML, where quotes and brackets may be written as &#x27;."""
+    cut = _CUT_ELEMENT.search(text)
+    if cut and is_sensitive(cut[2]):
+        text = f"{text[:cut.end(1)]}{REDACTED}"
     text = redact_text(text)
     # Only after that: an unescaped quote or bracket looks like the end of a value.
     plain = html.unescape(text)
@@ -83,26 +111,38 @@ def redact_markup(text: str) -> str:
     return text if redacted == plain else redacted
 
 
-def _named_values(text: str) -> Iterator[Secret]:
-    """The values of secret names in JSON, GraphQL and printed objects, also nested ones."""
-    position = line_end = 0
-    while name := _NAMED_VALUE.search(text, position):
+def _fields(text: str) -> Iterator[Secret]:
+    """The values of secret fields in JSON and printed dictionaries, also nested ones."""
+    position = 0
+    while name := _FIELD.search(text, position):
         position = name.end()
-        if not is_sensitive(name["quoted"] or name["bare"]):
+        if not is_sensitive(name[2]):
             continue
+        before = max(0, name.start() - 2)
+        if name[3] and not _OPENS_PAIR.fullmatch(text, before, name.start()):
+            continue
+        end = _value_end(text, position, len(text)) or len(text)
+        if end > position:
+            yield position, end, f"{name[1]}{REDACTED}{name[1]}"
+            position = end
 
-        limit = len(text)
-        if name["bare"]:
-            if line_end < position:
-                line_end = text.find("\n", position)
-                line_end = limit if line_end < 0 else line_end
-            limit = line_end
-        end = _value_end(text, position, limit)
+
+def _assignments(text: str) -> Iterator[Secret]:
+    """The quoted values and numbers of secret names in GraphQL, code and printed objects."""
+    position = line_end = 0
+    while name := _ASSIGNMENT.search(text, position):
+        position = name.end()
+        if not is_sensitive(name[1]):
+            continue
+        if line_end < position:
+            line_end = text.find("\n", position)
+            line_end = len(text) if line_end < 0 else line_end
+        end = _value_end(text, position, line_end)
         if end is None:
             # The text was cut inside the value, or in code, this quote closes another string.
-            end = limit if limit == len(text) else position
+            end = line_end if line_end == len(text) else position
         if end > position:
-            quote = name[1] or name[4] or ""
+            quote = name[2] or ""
             yield position, end, f"{quote}{REDACTED}{quote}"
             position = end
 
@@ -171,12 +211,8 @@ def _tag_contents(text: str) -> Iterator[Secret]:
         start = tag.end()
         if start < done or not is_sensitive(tag[1].rpartition(":")[2]):
             continue
-        if last_closing.get(tag[1], -1) >= start:
+        if last_closing.get(tag[1], -1) > start:
             done = text.index(f"</{tag[1]}>", start)
-        else:
-            cut = _CUT_CONTENT.match(text, start)
-            done = cut.end() if cut else start
-        if done > start:
             yield start, done, REDACTED
 
 
@@ -190,8 +226,10 @@ def _form_values(text: str) -> Iterator[Secret]:
             continue
         found = _FORM_VALUE.match(text, position)
         value = found[0] if found else ""
+        if _QUOTE_CHARACTER.match(text, position + len(value)):
+            value = value.rstrip("\\")  # they belong to the quote
         if in_prose:
-            value = value.rstrip(",;)")
+            value = value.rstrip(",;)]")
             if value == name[2] or _is_code(value):
                 continue
         if value:

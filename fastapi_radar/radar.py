@@ -9,15 +9,16 @@ from fastapi import Depends, FastAPI
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import Session
+from starlette.types import ASGIApp
 
 from .api import create_api_router
 from .capture import QueryCapture
 from .log_handler import RadarLoggingHandler
 from .mcp import create_mcp_router
-from .middleware import RadarMiddleware, UnhandledErrorMiddleware
+from .middleware import RadarMiddleware, watch_exception_handler
 from .models import Base, utcnow
 from .outgoing import capture_outgoing_calls
-from .storage import Storage, create_tables, delete_captured_data, open_default_storage
+from .storage import Storage, delete_captured_data, open_default_storage
 from .ui import create_dashboard_router
 
 
@@ -53,24 +54,22 @@ class Radar:
 
         self.app = app
         self.db_engine = db_engine
-        self.storage_engine = storage_engine or open_default_storage(db_path)
         self.dashboard_path = dashboard_path.rstrip("/")
         self.retention_hours = retention_hours
         self.capture_sql_bindings = capture_sql_bindings
         self.exclude_paths = [*(exclude_paths or []), self.dashboard_path, "/favicon.ico"]
-        self.storage = Storage(self.storage_engine, max_requests, retention_hours)
+        self.storage = Storage(
+            storage_engine or open_default_storage(db_path), max_requests, retention_hours
+        )
 
         app.add_middleware(
             RadarMiddleware,
-            save=self.storage.save,
+            storage=self.storage,
             exclude_paths=self.exclude_paths,
             max_body_size=max_body_size,
             with_sql_parameters=capture_sql_bindings,
         )
-        build_middleware_stack = app.build_middleware_stack
-        app.build_middleware_stack = lambda: (  # type: ignore[method-assign]
-            UnhandledErrorMiddleware(build_middleware_stack())
-        )
+        self._watch_exception_handlers()
         if db_engine:
             QueryCapture(capture_parameters=capture_sql_bindings).register(db_engine)
         if enable_tracing:
@@ -104,6 +103,27 @@ class Radar:
             create_dashboard_router(self.dashboard_path, settings, dependencies, include_in_schema)
         )
 
+    def _watch_exception_handlers(self) -> None:
+        app = self.app
+        build_middleware_stack = app.build_middleware_stack
+
+        def build_watched_stack() -> ASGIApp:
+            handlers = app.exception_handlers
+            app.exception_handlers = {
+                key: watch_exception_handler(handler) if key in (500, Exception) else handler
+                for key, handler in handlers.items()
+            }
+            try:
+                return build_middleware_stack()
+            finally:
+                app.exception_handlers = handlers
+
+        app.build_middleware_stack = build_watched_stack  # type: ignore[method-assign]
+
+    @property
+    def storage_engine(self) -> Engine:
+        return self.storage.engine
+
     def get_session(self) -> AbstractContextManager[Session]:
         """Get a database session for radar storage."""
         return self.storage.session()
@@ -126,7 +146,7 @@ class Radar:
 
     def create_tables(self) -> None:
         """Create the database tables, or bring those of an older version up to date."""
-        create_tables(self.storage_engine)
+        self.storage.create_tables()
 
     def drop_tables(self) -> None:
         """Drop all Radar tables."""

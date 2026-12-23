@@ -257,6 +257,8 @@ The `storage_engine` parameter takes precedence over `RADAR_STORAGE_URL`, which 
 
 Only one process can open a DuckDB file. With `fastapi dev`, `uvicorn --reload`, or when another process already uses the file, Radar keeps its data in memory. It is gone after a reload, and with several workers each shows only its own requests. Use `storage_engine` with SQLite or another database to share and keep the data.
 
+With `gunicorn --preload`, call `radar.create_tables()` in the [lifespan](https://fastapi.tiangolo.com/advanced/events/) of your app and not at import time. A DuckDB database that is open when the process forks does not work in the workers.
+
 ## Capturing Logs
 
 FastAPI Radar can capture Python log records and display them in the dashboard. Call `attach_logger()` after creating the `Radar` instance to register a logging handler.

@@ -106,7 +106,9 @@ export function RequestView({ id, live }: { id: string; live: boolean }) {
         headers={request.headers}
         body={request.body}
       />
-      <Message title={t.response} headers={request.response_headers} body={request.response_body} />
+      {Object.keys(request.response_headers).length > 0 && (
+        <Message title={t.response} headers={request.response_headers} body={request.response_body} />
+      )}
     </article>
   );
 }

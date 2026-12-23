@@ -62,16 +62,35 @@ SECRET = "s3cr3t-value"
         # Bytes, as in a printed ASGI scope
         f"{{'password': b'{SECRET}'}}",
         f"[(b'host', b'localhost'), (b'cookie', b'session={SECRET}')]",
+        f"FormData([('name', 'Ada'), ('password', '{SECRET}')])",
+        # Connection strings, fragments and nested form fields
+        f"Server=db;UID=sa;PWD={SECRET};",
+        f"Password={SECRET};",
+        f"https://example.com/#access_token={SECRET}&state=1",
+        f"user=ada,password={SECRET}",
+        f"[token={SECRET}]",
+        f"user[password]={SECRET}&page=1",
+        f"user%5Bpassword%5D={SECRET}&page=1",
+        f"password=h4'{SECRET}&page=1",
+        f'{{"env": "DEBUG=1\\nAPI_KEY={SECRET}"}}',
+        # Secrets without a telling name
+        f"Authorization: Basic {SECRET}",
+        f"-----BEGIN RSA PRIVATE KEY-----\n{SECRET}\n-----END RSA PRIVATE KEY-----",
+        # After a text that ends like a name
+        f'{{"hint":"Enter your password:","password":"{SECRET}"}}',
+        f'{{"next":"/reset?token=","password":"{SECRET}"}}',
         # XML
         f"<user><name>Ada</name><password>{SECRET}</password></user>",
         f'<wsse:Password Type="text">{SECRET}</wsse:Password>',
         f"<secret><id>1</id><value>{SECRET}</value></secret>",
         f"<password><![CDATA[{SECRET}]]></password>",
-        f"<user><password>{SECRET}",
         # Validation errors
         f'{{"detail":[{{"loc":["body","password"],"msg":"Too short","input":"{SECRET}"}}]}}',
         f'{{"detail":[{{"loc":["body","card","pin"],"msg":"Too long","input":["{SECRET}"]}}]}}',
         f'{{"detail":[{{"loc":["body"],"msg":"No dictionary","input":"password={SECRET}"}}]}}',
+        f'{{"loc":["body","function-after[check(), Login]","password"],"input":"{SECRET}"}}',
+        f"1 validation error for Login\nfunction-after[check(), Login].password\n  Too short "
+        f"[type=string_too_short, input_value='{SECRET}', input_type=str]",
         f"[{{'loc': ('body', 'password'), 'msg': 'Too short', 'input': '{SECRET}'}}]",
         f"1 validation error for Signup\nlogin.password\n  Too short "
         f"[type=string_too_short, input_value='{SECRET}', input_type=str]",
@@ -101,6 +120,12 @@ def test_secrets_are_removed(text):
         "SELECT id FROM users WHERE token=:token AND active",
         "User(name='Ada', token=None)",
         "<Token object at 0x10>, <Token.INT: 1>",
+        "Instance <AccessToken at 0x10> is not bound to a Session; attribute refresh failed",
+        '{"detail":"Send the header Authorization: Bearer <token>","code":401}',
+        '{"label":"Password:","value":"x"}',
+        '{"labels":["Password:", 1, "token=", null], "last": {"text": "token:"}}',
+        str({"payload": '{"label": "Password:"}', "Password:": "Token:"}),
+        '{"required":["password","email"]}',
         "<label for='password'>Password</label><input type='password'>",
         "Unexpected token in line 5",
         '{"detail":[{"loc":["body","age"],"msg":"Not a number","input":"abc"}]}',
@@ -114,6 +139,12 @@ def test_ordinary_text_is_left_alone(text):
 
 
 def test_what_is_left_can_still_be_parsed():
+    assert json.loads(redact_text(r'{"message":"login with password=\"abc\" failed"}'))
+    assert json.loads(redact_text(r'{"html":"<a href=\"/reset?token=abc\">Reset</a>"}'))
+
+    unclosed = redact_text(f'{{"note":"token=\'","id":1,"access_token":"\'{SECRET}"}}')
+    assert json.loads(unclosed) == {"note": "token='", "id": 1, "access_token": REDACTED}
+
     inner = json.dumps({"token": 'a"b\\', "id": 1})
     outer = json.dumps({"in": inner})
     text = json.dumps({"password": 'x\\"y\\', "secrets": [["]"]], "inner": inner, "outer": outer})
@@ -152,8 +183,11 @@ def test_values_are_removed_by_name():
         f"<pre>{{&#x27;password&#x27;: &#x27;{SECRET}&#x27;}}</pre>",
         f"<body>&lt;password&gt;{SECRET}&lt;/password&gt;</body>",
         f'<user password="a&quot;{SECRET}" />',
+        f'<user password=", {SECRET}" />',
         f"<password>a&lt;/password&gt;{SECRET}</password>",
         f"<p>&#x27;token&#x27;: &#x27;x&#x27;</p><password>a&lt;b {SECRET}",
+        f"<user><password>{SECRET}",  # cut at max_body_size
+        f"<user><wsse:Password><![CDATA[{SECRET}",
     ],
 )
 def test_secrets_are_removed_from_markup(text):
@@ -166,6 +200,21 @@ def test_ordinary_markup_is_left_alone():
     assert redact_markup(text) == text
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Signup(password='x y', id=1)", f"Signup(password='{REDACTED}', id=1)"),
+        ('login(password: \\"x\\")', f'login(password: \\"{REDACTED}\\")'),
+        ('{"pin": 1234, "id": 1}', f'{{"pin": "{REDACTED}", "id": 1}}'),
+        ("{'token': b'x', 'id': 1}", f"{{'token': b'{REDACTED}', 'id': 1}}"),
+        ("Card(cvv=123, id=1)", f"Card(cvv={REDACTED}, id=1)"),
+        ("<pin>1234</pin><id>1</id>", f"<pin>{REDACTED}</pin><id>1</id>"),
+    ],
+)
+def test_only_the_value_is_replaced(text, expected):
+    assert redact_text(text) == expected
+
+
 def test_common_passwords_are_no_code():
     assert redact_text("user=ada, password=secret123, ip=::1") == (
         f"user=ada, password={REDACTED}, ip=::1"
@@ -173,7 +222,9 @@ def test_common_passwords_are_no_code():
 
 
 def test_numbered_names_are_recognized():
-    assert set(redact_values({"pin_1": "1234", "ssn__0": "078"}).values()) == {REDACTED}
+    values = redact_values({"pin_1": "1234", "ssn__0": "078", "cvv_m0": "123", "crypt_1": "abc"})
+
+    assert set(values.values()) == {REDACTED}
     assert redact_values({"spin_1": "1234"}) == {"spin_1": "1234"}
 
 
@@ -214,6 +265,14 @@ def test_url_parameters_have_more_secret_names():
         "(token={" * 12_000 + "}",
         "(token=" * 14_000 + ")" * 1_000,
         "[parameters: " * 8_000,
+        "('token', " * 10_000,
+        "token=\\" * 12_000 + '"',
+        "?token=" + "\\" * 50_000,
+        "<token><![CDATA[" * 6_000,
+        "-----BEGIN PRIVATE KEY-----" * 3_000,
+        "Authorization: " * 6_000,
+        '"loc":[' + "[(" * 50_000,
+        "\n" + "a" * 150 + "\n  x" * 600,
     ],
 )
 def test_hostile_text_takes_no_longer_than_ordinary_text(text):

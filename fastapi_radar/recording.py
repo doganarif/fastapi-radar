@@ -31,9 +31,10 @@ _LIBRARY_DIRS = tuple(
     }
     | {os.path.dirname(os.path.realpath(__file__)) + os.sep}
 )
-# Below these on the stack is what started the server or sent the request, not what serves it.
+# What called these is middleware or the server, not the code that serves the request.
 _OUTSIDE = re.compile(
-    r"fastapi_radar\.middleware|asyncio\.(?:events|runners)|(?:uvicorn|hypercorn|granian)(?:\..+)?"
+    r"(?:fastapi|starlette)\.routing|fastapi_radar\.middleware|asyncio\.(?:events|runners)"
+    r"|(?:uvicorn|hypercorn|granian)(?:\..+)?"
 )
 
 

@@ -33,7 +33,8 @@ class QueryCapture:
             return
 
         with recording_errors_logged():
-            call = recording.start_call("sql", describe_statement(statement))
+            label = describe_statement(truncate(statement.strip(), MAX_SQL_LENGTH))
+            call = recording.start_call("sql", label)
             context._radar_call = (recording, call)
             # "many" is also true for one INSERT whose parameters are the values of all rows.
             if many and isinstance(parameters, list):
@@ -63,21 +64,27 @@ class QueryCapture:
 
 @lru_cache(maxsize=1024)
 def describe_statement(statement: str) -> str:
-    return redact_text(truncate(statement.strip(), MAX_SQL_LENGTH))
+    return redact_text(statement)
 
 
 def describe_parameters(
     parameters: Any, names: Optional[List[str]] = None
 ) -> Union[Dict[str, str], List[str]]:
     """Describe the values, without the ones whose names give them away as secrets."""
+    has_secret = any(is_sensitive(str(name)) for name in names or parameters)
     if names and not isinstance(parameters, dict):
         if len(names) == len(parameters):
             parameters = dict(zip(names, parameters))
-        elif any(is_sensitive(name) for name in names):
+        elif has_secret:
             return [REDACTED]  # the values of several rows, and no telling which is which
     if isinstance(parameters, dict):
+
+        def is_secret(name: str) -> bool:
+            # An upsert gives the new password as param_1, without its name.
+            return is_sensitive(name) or (has_secret and name.startswith("param_"))
+
         return {
-            str(name): REDACTED if is_sensitive(str(name)) else describe_value(value)
+            str(name): REDACTED if is_secret(str(name)) else describe_value(value)
             for name, value in list(parameters.items())[:MAX_PARAMETERS]
         }
     return [describe_value(value) for value in parameters[:MAX_PARAMETERS]]
