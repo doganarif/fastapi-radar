@@ -1,5 +1,6 @@
 """Records SQL queries through SQLAlchemy events."""
 
+import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Union
 
@@ -42,7 +43,10 @@ class QueryCapture:
                 parameters = parameters[0]
             if self.capture_parameters and parameters:
                 names = getattr(context.compiled, "positiontup", None)
-                call.detail["parameters"] = describe_parameters(parameters, names)
+                if not names and not isinstance(parameters, dict) and mentions_secret(statement):
+                    call.detail["parameters"] = [REDACTED]
+                else:
+                    call.detail["parameters"] = describe_parameters(parameters, names)
 
     def _after_execute(
         self, conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
@@ -65,6 +69,10 @@ class QueryCapture:
 @lru_cache(maxsize=1024)
 def describe_statement(statement: str) -> str:
     return redact_text(statement, is_cut=len(statement) > MAX_SQL_LENGTH)
+
+
+def mentions_secret(statement: str) -> bool:
+    return any(map(is_sensitive, re.findall(r"\w+", statement)))
 
 
 def describe_parameters(

@@ -1,6 +1,7 @@
 """The JSON API behind the dashboard."""
 
 from contextlib import AbstractContextManager
+from contextvars import copy_context
 from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional
 
@@ -24,6 +25,7 @@ def create_api_router(
     slow_ms: float,
 ) -> APIRouter:
     router = APIRouter(prefix=prefix, tags=["radar"], dependencies=dependencies)
+    context = copy_context()  # as it is before any request
 
     @router.get("/overview")
     def overview() -> Dict[str, Any]:
@@ -65,7 +67,7 @@ def create_api_router(
                 return _found(_load(session, request_id))
 
         try:
-            return await replay(await run_in_threadpool(load), request)
+            return await replay(await run_in_threadpool(load), request, context)
         except NotReplayable as error:
             raise HTTPException(status_code=409, detail=str(error))
         except ReplayTimeout as error:

@@ -3,8 +3,8 @@
 import logging
 
 import pytest
+from sqlalchemy import create_engine, text
 
-from fastapi_radar import Radar
 from fastapi_radar.models import CapturedLog
 
 
@@ -109,13 +109,16 @@ def test_storage_failure_does_not_reach_the_app(radar, logger, capsys):
     assert "Traceback" in capsys.readouterr().err  # logging's own error report
 
 
-def test_sql_parameters_are_left_out_when_asked(app, storage_engine):
-    radar = Radar(app, storage_engine=storage_engine, capture_sql_bindings=False)
-    radar.create_tables()
-    logger = logging.getLogger("shop.sql")
-    handler = radar.attach_logger(logger)
-    logger.info("failed [parameters: ('private',)]")
-    logger.removeHandler(handler)
+def test_the_log_of_sqlalchemy_has_no_parameters(radar):
+    engine_logger = logging.getLogger("sqlalchemy.engine")
+    handler = radar.attach_logger(engine_logger)
+    with create_engine("sqlite://", echo=True).connect() as connection:
+        for _ in range(2):
+            connection.execute(text("SELECT :a"), {"a": "private"})
+        connection.exec_driver_sql("SELECT ?", ("private",))
+    engine_logger.removeHandler(handler)
 
     with radar.get_session() as session:
-        assert session.query(CapturedLog).one().message == "failed [parameters hidden]"
+        messages = [log.message for log in session.query(CapturedLog)]
+    assert sum(message.endswith("] [parameters hidden]") for message in messages) == 3
+    assert "private" not in str(messages)

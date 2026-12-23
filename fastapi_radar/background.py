@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from .models import BackgroundTask, utcnow
 from .recording import current_recording
-from .utils import hide_sql_parameters, redact_text
+from .utils import redact_text
 
 logger = logging.getLogger("fastapi_radar")
 
@@ -53,7 +53,7 @@ def _tracked(get_session: Callable, name: str, request_id: Optional[str]) -> Ite
     try:
         yield
     except BaseException as error:  # a cancelled task did not complete either
-        message = redact_text(hide_sql_parameters(str(error)))
+        message = redact_text(str(error))
         task.error = message or type(error).__name__
         raise
     finally:

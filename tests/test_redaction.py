@@ -8,7 +8,6 @@ import pytest
 from fastapi_radar.capture import MAX_PARAMETER_LENGTH, describe_value
 from fastapi_radar.utils import (
     REDACTED,
-    hide_sql_parameters,
     redact_markup,
     redact_text,
     redact_values,
@@ -30,6 +29,11 @@ SECRET = "s3cr3t-value"
         f"https://example.com/login?token={SECRET}&page=2",
         f"https://example.com/?x-amz-signature={SECRET}",
         f"postgresql://admin:{SECRET}@localhost/shop",
+        f"https://{SECRET}:@api.stripe.com/v1/charges",
+        f"https://{SECRET}@github.com/ada/shop.git",
+        f"https://api.telegram.org/bot123456:{SECRET}-0123456789/sendMessage",
+        f"https://hooks.slack.com/services/T0AAAAAAA/B0AAAAAAA/{SECRET}0123456789",
+        f"https://discord.com/api/webhooks/1234567890/{SECRET}-0123456789",
         f"Authorization: Bearer {SECRET}{SECRET}",
         f"session eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{SECRET}",
         '{"card_number": 4242424242424242, "cvv": 123}',
@@ -134,6 +138,9 @@ def test_secrets_are_removed(text):
         "1 validation error for User\nage\n  Wrong [type=int, input_value='x', input_type=str]",
         "Basic functionality, bearer authentication",
         "http://localhost:8000/orders?page=2",
+        '{"base":"http://localhost:8000","email":"ada@example.com","id":1}',
+        "https://example.com?email=ada@example.com",
+        "https://example.com/services/billing/invoices/2026",
     ],
 )
 def test_ordinary_text_is_left_alone(text):
@@ -245,6 +252,17 @@ def test_only_the_value_is_replaced(text, expected):
     assert redact_text(text) == expected
 
 
+def test_values_of_sql_statements_are_removed():
+    values = r"[parameters: (1, \"x]\")]"
+    error = rf'{{"detail":"no such table: a\n{values}\n(Background on this error)","id":1}}'
+
+    assert json.loads(redact_text(error)) == {
+        "detail": "no such table: a\n[parameters hidden]\n(Background on this error)",
+        "id": 1,
+    }
+    assert redact_text("[raw sql] ('a', 'b')") == "[raw sql] [parameters hidden]"
+
+
 def test_common_passwords_are_no_code():
     assert redact_text("user=ada, password=secret123, ip=::1") == (
         f"user=ada, password={REDACTED}, ip=::1"
@@ -273,6 +291,11 @@ def test_url_parameters_have_more_secret_names():
         '"token": "' * 10_000,
         "?token" * 15_000,
         "://a:" * 20_000,
+        "://" + "a" * 100_000,
+        "/services/a/" * 8_000,
+        "[parameters: ]" * 7_000,
+        "[parameters: " + "]\\" * 50_000,
+        "[generated in " * 7_000,
         "'token'" + " " * 100_000,
         "Bearer " * 15_000,
         "\\" * 100_000,
@@ -309,6 +332,5 @@ def test_hostile_text_takes_no_longer_than_ordinary_text(text):
     started = perf_counter()
     redact_markup(text, is_cut=True)
     redact_values({text: text})
-    hide_sql_parameters(text)
 
     assert perf_counter() - started < 0.5

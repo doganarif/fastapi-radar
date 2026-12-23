@@ -72,8 +72,24 @@ def test_secret_parameters_are_recognized_by_name(app, db_engine, client, last_r
     }
 
 
-def test_parameters_can_be_left_out(app, db_engine, storage_engine):
+def test_errors_do_not_show_parameters_without_names(app, db_engine, client, last_request):
     private = "".join(["hun", "ter2"])  # so that the captured code does not contain it
+
+    @app.get("/broken")
+    def broken():
+        with db_engine.connect() as connection:
+            connection.exec_driver_sql("INSERT INTO missing (password) VALUES (?)", (private,))
+
+    client.get("/broken")
+
+    request = last_request()
+    assert "[parameters hidden]\n(Background on" in request["exception"]["message"]
+    assert request["calls"][0]["detail"]["parameters"] == [REDACTED]
+    assert private not in str(request)
+
+
+def test_parameters_can_be_left_out(app, db_engine, storage_engine):
+    private = "".join(["hun", "ter2"])
     Radar(
         app, db_engine=db_engine, storage_engine=storage_engine, capture_sql_bindings=False
     ).create_tables()

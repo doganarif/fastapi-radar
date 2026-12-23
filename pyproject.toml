@@ -1,6 +1,6 @@
 [project]
 name = "fastapi-radar"
-version = "0.5.0"
+version = "0.5.1"
 description = "A debugging dashboard for FastAPI, for you and your coding agent"
 readme = "README.md"
 requires-python = ">=3.9"

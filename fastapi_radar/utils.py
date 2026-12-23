@@ -67,8 +67,17 @@ _PRIVATE_KEY = re.compile(
     r"""(?:[^"'<>]*?-----END [A-Z ]{0,30}PRIVATE KEY-----|[^"'<>]*)"""
 )
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
-_URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
-_SQL_PARAMETERS = re.compile(r"\[parameters: .*")
+_URL_LOGIN = re.compile(r"""(://)[^/\s@?#"'<>\\]+@""")
+_WEBHOOK = re.compile(
+    r"(/bot\d{1,20}:|/services/\w{1,100}/\w{1,100}/|/webhooks/\d{1,30}/)[\w\-]{20,}"
+)
+# SQLAlchemy puts the values of a statement into its errors, and into its log with echo=True.
+# Most of them come without a name. Recorded queries show the ones that are no secrets.
+_SQL_ERROR = re.compile(r"\[parameters: (?:.*\](?=\\*n?\s?\(Background on)|.*)")
+_SQL_LOG = re.compile(
+    r"(\[(?:generated in|cached since|raw sql|no key|caching disabled|dialect )[^\]\n]{0,100}\] )"
+    r"[(\[{].*"
+)
 
 # The start and the end of a secret, and what to put in its place
 Secret = Tuple[int, int, str]
@@ -84,6 +93,7 @@ def is_sensitive(name: str, in_url: bool = False) -> bool:
 
 def redact_text(text: str, is_cut: bool = False) -> str:
     """Remove secrets from a body, URL, log message or traceback."""
+    text = _SQL_LOG.sub(r"\1[parameters hidden]", _SQL_ERROR.sub("[parameters hidden]", text))
     if is_cut:
         text = _without_cut_element(text)
     for find_secrets in (_fields, _wrong_values, _assignments, _tag_contents, _form_values):
@@ -95,8 +105,8 @@ def redact_text(text: str, is_cut: bool = False) -> str:
 
     text = _PRIVATE_KEY.sub(rf"\1{REDACTED}", text)
     text = _AUTHORIZATION.sub(rf"\1 {REDACTED}", _BEARER.sub(rf"\1 {REDACTED}", text))
-    text = _JWT.sub(REDACTED, text)
-    return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
+    text = _WEBHOOK.sub(rf"\1{REDACTED}", _JWT.sub(REDACTED, text))
+    return _URL_LOGIN.sub(rf"\1{REDACTED}@", text)
 
 
 def redact_markup(text: str, is_cut: bool = False) -> str:
@@ -266,11 +276,6 @@ def redact_values(values: Mapping[str, str], in_url: bool = False) -> Dict[str, 
         name: REDACTED if is_sensitive(name, in_url) else redact_text(value)
         for name, value in values.items()
     }
-
-
-def hide_sql_parameters(text: str) -> str:
-    """Remove the parameters that SQLAlchemy puts into its error messages."""
-    return _SQL_PARAMETERS.sub("[parameters hidden]", text)
 
 
 def decode_headers(headers: Iterable[Tuple[bytes, bytes]]) -> Dict[str, str]:

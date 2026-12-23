@@ -2,13 +2,17 @@
 
 import asyncio
 import shlex
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
 
 import fastapi_radar
+from fastapi_radar import Radar
 
 from .conftest import API
 
@@ -83,13 +87,10 @@ def test_replay_never_leaves_the_app(client, replay_last):
     assert '"value":"1"' in replayed["response_body"]
 
 
-def test_replay_sends_the_body_and_the_callers_address(client, replay_last):
+def test_replay_sends_the_body(client, replay_last):
     client.post("/echo", json={"name": "Zoë"})
 
-    replayed = replay_last()
-
-    assert "Zoë" in replayed["body"]
-    assert '"client":"testclient"' in replayed["response_body"]
+    assert "Zoë" in replay_last()["body"]
 
 
 def test_replay_carries_no_credentials(client, replay_last):
@@ -98,6 +99,46 @@ def test_replay_carries_no_credentials(client, replay_last):
 
     mine = {"authorization": "Bearer admin", "cookie": "session=admin"}
     assert '"caller":null' in replay_last(headers=mine)["response_body"]
+
+
+def test_replay_does_not_know_who_asked_for_it(app, client, replay_last):
+    user = ContextVar("user", default=None)
+
+    @app.middleware("http")
+    async def log_in(request: Request, call_next):
+        if request.headers.get("authorization") == "Bearer admin":
+            request.state.user = "admin"
+            user.set("admin")
+        return await call_next(request)
+
+    @app.get("/whoami")
+    async def whoami(request: Request):
+        return [getattr(request.state, "user", None), user.get(), request.client.host]
+
+    client.get("/whoami")
+
+    replayed = replay_last(headers={"authorization": "Bearer admin"})
+    assert replayed["response_body"] == '[null,null,"replay"]'
+
+
+def test_replay_has_the_state_of_the_lifespan(storage_engine):
+    @asynccontextmanager
+    async def lifespan(app):
+        yield {"greeting": "hello"}
+
+    app = FastAPI(lifespan=lifespan)
+    Radar(app, storage_engine=storage_engine).create_tables()
+
+    @app.get("/greeting")
+    def greeting(request: Request):
+        return request.state.greeting
+
+    with TestClient(app) as client:
+        client.get("/greeting")
+        request_id = client.get(f"{API}/requests").json()["items"][0]["request_id"]
+        replayed = client.post(f"{API}/requests/{request_id}/replay").json()
+
+    assert replayed["status_code"] == 200
 
 
 def test_replay_takes_the_same_path(app, client, replay_last):

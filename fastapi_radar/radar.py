@@ -66,7 +66,6 @@ class Radar:
             storage=self.storage,
             exclude_paths=self.exclude_paths,
             max_body_size=max_body_size,
-            with_sql_parameters=capture_sql_bindings,
         )
         self._watch_exception_handlers()
         if db_engine:
@@ -129,9 +128,7 @@ class Radar:
         level: int = logging.DEBUG,
     ) -> logging.Handler:
         """Attach a handler to capture Python log records into the Radar database."""
-        handler = RadarLoggingHandler(
-            self.get_session, level, with_sql_parameters=self.capture_sql_bindings
-        )
+        handler = RadarLoggingHandler(self.get_session, level)
         target = logger if logger is not None else logging.getLogger()
         if target.level == logging.NOTSET or target.level > level:
             target.setLevel(level)

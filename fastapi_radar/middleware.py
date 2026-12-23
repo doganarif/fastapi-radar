@@ -14,10 +14,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .models import MAX_URL_LENGTH, CapturedCall, CapturedException, CapturedRequest
 from .recording import Recording, app_path, current_recording, recording_errors_logged
+from .replay import LIFESPAN_STATE
 from .storage import Storage
 from .utils import (
     decode_headers,
-    hide_sql_parameters,
     redact_markup,
     redact_text,
     redact_values,
@@ -130,7 +130,7 @@ class CapturedExchange:
             await run_in_threadpool(update)
 
     def fail(self, error: Exception) -> None:
-        self.exception = describe_exception(error, self._radar.with_sql_parameters)
+        self.exception = describe_exception(error)
         self.exception.request_id = self.recording.request_id
         self.exception.created_at = self.recording.started_at
 
@@ -193,13 +193,10 @@ class CapturedExchange:
         )
 
     def _answer(self) -> Dict[str, Any]:
-        body = self.response_body.text(self.response_headers)
-        if body and not self._radar.with_sql_parameters:
-            body = hide_sql_parameters(body)
         return {
             "status_code": self.status_code,
             "response_headers": redact_values(self.response_headers),
-            "response_body": body,
+            "response_body": self.response_body.text(self.response_headers),
         }
 
 
@@ -210,16 +207,18 @@ class RadarMiddleware:
         storage: Storage,
         exclude_paths: List[str],
         max_body_size: int = 10000,
-        with_sql_parameters: bool = True,
     ):
         self.app = app
         self.storage = storage
         self.exclude_paths = tuple(exclude_paths)
         self.max_body_size = max_body_size
-        self.with_sql_parameters = with_sql_parameters
+        self._lifespan_state: Dict[str, Any] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            self._lifespan_state = scope.get("state", {})
         if scope["type"] != "http" or self._is_excluded(scope):
+            scope[LIFESPAN_STATE] = self._lifespan_state
             await self.app(scope, receive, send)
             return
 
@@ -310,14 +309,8 @@ def client_ip(connection: HTTPConnection, headers: Dict[str, str]) -> str:
     return (forwarded or headers.get("x-real-ip") or direct)[:50]
 
 
-def describe_exception(error: Exception, with_sql_parameters: bool) -> CapturedException:
+def describe_exception(error: Exception) -> CapturedException:
     """Turn an exception into a row, with the code around the innermost line of the app."""
-
-    def clean(text: str) -> str:
-        if not with_sql_parameters:
-            text = hide_sql_parameters(text)
-        return redact_text(text)
-
     # The frames before the app's first line are only the server calling it.
     start = error.__traceback__
     while start and not app_path(start.tb_frame.f_code.co_filename):
@@ -325,8 +318,8 @@ def describe_exception(error: Exception, with_sql_parameters: bool) -> CapturedE
     trace = traceback.format_exception(type(error), error, start or error.__traceback__)
     exception = CapturedException(
         exception_type=type(error).__name__[:100],
-        exception_value=clean(str(error)),
-        traceback=clean("".join(trace)),
+        exception_value=redact_text(str(error)),
+        traceback=redact_text("".join(trace)),
     )
 
     app_frames = [
@@ -339,7 +332,7 @@ def describe_exception(error: Exception, with_sql_parameters: bool) -> CapturedE
         exception.source = f"{path}:{line}"[:500]
         exception.function = code.co_name[:200]
         exception.code = [
-            [number, clean(text).rstrip("\n")]
+            [number, redact_text(text).rstrip("\n")]
             for number in range(max(1, line - LINES_AROUND), line + LINES_AROUND + 1)
             if (text := linecache.getline(code.co_filename, number))
         ]
