@@ -1,6 +1,7 @@
 """Redaction and text helpers."""
 
 import hashlib
+import html
 import re
 from functools import lru_cache
 from typing import Any, Dict, Iterable, Iterator, Mapping, Match, Optional, Tuple
@@ -38,14 +39,15 @@ _TAG = re.compile(r"<([\w.\-:]{1,100})(?:\s[^<>]{0,500})?>")
 _CLOSING_TAG = re.compile(r"</([\w.\-:]{1,100})>")
 _CUT_CONTENT = re.compile(r"[^<]*\Z")
 _FORM_NAME = re.compile(
-    r"""(?:^|(\s)|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=(?!=)|%3D)""", re.IGNORECASE
+    r"""(?:^|([\s(,;])|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=(?!=)|%3D)""", re.IGNORECASE
 )
 _FORM_VALUE = re.compile(r"""[^&\s"'<>]*""")
-_VALUE_IN_CODE = re.compile(r".*[,)]|\?|:\w+|%s|%\(\w+\)s|\$\d+|\{.*\}|None|True|False")
+_NOT_A_VALUE = re.compile(r"\?|:\w+|%s|%\(\w+\)s|\$\d+|\{[^{}]*\}|None|True|False")
+_ATTRIBUTE = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+")
 _BEARER = re.compile(r"\b(Bearer)\s+[\w\-.~+/]{16,}=*", re.IGNORECASE)
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
-_SQL_PARAMETERS = re.compile(r"\[parameters: .*\]")
+_SQL_PARAMETERS = re.compile(r"\[parameters: .*")
 
 # The start and the end of a secret, and what to put in its place
 Secret = Tuple[int, int, str]
@@ -53,7 +55,9 @@ Secret = Tuple[int, int, str]
 
 def is_sensitive(name: str, in_url: bool = False) -> bool:
     """Whether a header, field or parameter holds a secret, judged by its name."""
-    known = name.lower() in _SECRET_NAMES or bool(_SECRET_WORDS.search(name))
+    # SQLAlchemy numbers its parameters, as in pin_1 and pin__0.
+    plain_name = name.lower().rstrip("_0123456789")
+    known = plain_name in _SECRET_NAMES or bool(_SECRET_WORDS.search(name))
     return known or (in_url and name.lower() in _SECRET_NAMES_IN_URLS)
 
 
@@ -68,6 +72,15 @@ def redact_text(text: str) -> str:
 
     text = _JWT.sub(REDACTED, _BEARER.sub(rf"\1 {REDACTED}", text))
     return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
+
+
+def redact_markup(text: str) -> str:
+    """Remove secrets from HTML or XML, where quotes and brackets may be written as &#x27;."""
+    text = redact_text(text)
+    # Only after that: an unescaped quote or bracket looks like the end of a value.
+    plain = html.unescape(text)
+    redacted = redact_text(plain)
+    return text if redacted == plain else redacted
 
 
 def _named_values(text: str) -> Iterator[Secret]:
@@ -172,14 +185,24 @@ def _form_values(text: str) -> Iterator[Secret]:
     position = 0
     while name := _FORM_NAME.search(text, position):
         position = name.end()
-        after_space = bool(name[1])
-        if not is_sensitive(name[2], in_url=not after_space):
+        in_prose = bool(name[1])
+        if not is_sensitive(name[2], in_url=not in_prose):
             continue
-        value = _FORM_VALUE.match(text, position)
-        if not value or not value[0] or (after_space and _VALUE_IN_CODE.fullmatch(value[0])):
-            continue
-        yield position, value.end(), REDACTED
-        position = value.end()
+        found = _FORM_VALUE.match(text, position)
+        value = found[0] if found else ""
+        if in_prose:
+            value = value.rstrip(",;)")
+            if value == name[2] or _is_code(value):
+                continue
+        if value:
+            yield position, position + len(value), REDACTED
+            position += len(value)
+
+
+def _is_code(value: str) -> bool:
+    """Whether a value only says where the secret comes from, like ``settings.token``."""
+    is_attribute = bool(_ATTRIBUTE.fullmatch(value)) and is_sensitive(value)
+    return is_attribute or bool(_NOT_A_VALUE.fullmatch(value))
 
 
 def redact_values(values: Mapping[str, str], in_url: bool = False) -> Dict[str, str]:

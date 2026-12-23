@@ -5,7 +5,13 @@ from time import perf_counter
 
 import pytest
 
-from fastapi_radar.utils import REDACTED, redact_text, redact_values
+from fastapi_radar.utils import (
+    REDACTED,
+    hide_sql_parameters,
+    redact_markup,
+    redact_text,
+    redact_values,
+)
 
 SECRET = "s3cr3t-value"
 
@@ -48,6 +54,9 @@ SECRET = "s3cr3t-value"
         f'{{"query": "mutation {{ login(password: \\"{SECRET}\\") }}"}}',
         f"SELECT id FROM users WHERE token = '{SECRET}'",
         f"level=info token={SECRET} page=1",
+        f"Login failed: user=ada, password={SECRET}, ip=127.0.0.1",
+        f"Login failed (password={SECRET})",
+        f"user=ada;password={SECRET};ip=127.0.0.1",
         f"DEBUG=1\nAPI_KEY={SECRET}\nPORT=80",
         "Card(cvv=1234242)",
         # Bytes, as in a printed ASGI scope
@@ -85,6 +94,7 @@ def test_secrets_are_removed(text):
         "result = sorted(items, key=len)",
         "client = Client(token=settings.token)",
         "client = Client(host, token=settings.token, timeout=5)",
+        "client = Client(token=token, password=self._password)",
         'raise InvalidToken("Invalid token: " + reason)\nInvalidToken: Invalid token: expired',
         'if token=="":\n    return None',
         "UPDATE users SET token=?, name=? WHERE id=?",
@@ -136,6 +146,37 @@ def test_values_are_removed_by_name():
     assert set(values.values()) == {REDACTED}
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"<pre>{{&#x27;password&#x27;: &#x27;{SECRET}&#x27;}}</pre>",
+        f"<body>&lt;password&gt;{SECRET}&lt;/password&gt;</body>",
+        f'<user password="a&quot;{SECRET}" />',
+        f"<password>a&lt;/password&gt;{SECRET}</password>",
+        f"<p>&#x27;token&#x27;: &#x27;x&#x27;</p><password>a&lt;b {SECRET}",
+    ],
+)
+def test_secrets_are_removed_from_markup(text):
+    assert SECRET not in redact_markup(text)
+
+
+def test_ordinary_markup_is_left_alone():
+    text = "<p>1 &lt; 2 &amp;&amp; &quot;yes&quot;</p>"
+
+    assert redact_markup(text) == text
+
+
+def test_common_passwords_are_no_code():
+    assert redact_text("user=ada, password=secret123, ip=::1") == (
+        f"user=ada, password={REDACTED}, ip=::1"
+    )
+
+
+def test_numbered_names_are_recognized():
+    assert set(redact_values({"pin_1": "1234", "ssn__0": "078"}).values()) == {REDACTED}
+    assert redact_values({"spin_1": "1234"}) == {"spin_1": "1234"}
+
+
 def test_url_parameters_have_more_secret_names():
     assert redact_values({"key": "abc"}, in_url=True) == {"key": REDACTED}
     assert redact_values({"key": "abc"}) == {"key": "abc"}
@@ -170,11 +211,15 @@ def test_url_parameters_have_more_secret_names():
         "\ntoken\n  " * 10_000,
         "\ntoken\n  " * 10_000 + "input_value=",
         " token=" * 14_000,
+        "(token={" * 12_000 + "}",
+        "(token=" * 14_000 + ")" * 1_000,
+        "[parameters: " * 8_000,
     ],
 )
 def test_hostile_text_takes_no_longer_than_ordinary_text(text):
     started = perf_counter()
-    redact_text(text)
+    redact_markup(text)
     redact_values({text: text})
+    hide_sql_parameters(text)
 
     assert perf_counter() - started < 0.5

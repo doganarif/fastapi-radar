@@ -98,6 +98,28 @@ def test_the_answer_of_an_exception_handler_is_recorded(app, client, last_reques
     assert request["exception"]["type"] == "ValueError"
 
 
+@pytest.mark.parametrize("accept", ["text/html", "*/*"])
+@pytest.mark.parametrize("mounted", [False, True])
+def test_the_traceback_page_of_debug_mode_has_no_secrets(
+    app, client, last_request, accept, mounted
+):
+    failing = FastAPI() if mounted else app
+    failing.debug = True
+
+    @failing.get("/broken")
+    def broken():
+        raise ValueError("password='hunter2'")
+
+    if mounted:
+        app.mount("/inner", failing)
+    page = client.get("/inner/broken" if mounted else "/broken", headers={"accept": accept})
+    assert "hunter2" in page.text
+
+    request = last_request()
+    assert request["response_body"]
+    assert "hunter2" not in str(request)
+
+
 def test_errors_of_a_mounted_app_are_recorded_by_both(app, client, last_request, tmp_path):
     inner = FastAPI()
     inner_radar = Radar(inner, db_path=str(tmp_path))

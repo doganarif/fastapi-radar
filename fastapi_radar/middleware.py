@@ -13,7 +13,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .models import MAX_URL_LENGTH, CapturedCall, CapturedException, CapturedRequest
 from .recording import Recording, app_path, current_recording, recording_errors_logged
-from .utils import decode_headers, hide_sql_parameters, redact_text, redact_values
+from .utils import (
+    decode_headers,
+    hide_sql_parameters,
+    redact_markup,
+    redact_text,
+    redact_values,
+)
 
 LINES_AROUND = 4  # of code shown around the failing line
 
@@ -50,7 +56,9 @@ class CapturedBody:
             described = content_type if encoding == "identity" else f"{encoding} {content_type}"
             return f"[{self.size} bytes of {described}]"
 
-        body = redact_text(b"".join(self._chunks).decode("utf-8", errors="ignore"))
+        body = b"".join(self._chunks).decode("utf-8", errors="ignore")
+        is_markup = "html" in content_type or "xml" in content_type
+        body = redact_markup(body) if is_markup else redact_text(body)
         if self.size > self._kept:
             body += f"... [truncated {self.size - self._kept} bytes]"
         return body
@@ -59,27 +67,20 @@ class CapturedBody:
 class CapturedExchange:
     """One request and its response, as seen between the server and the app."""
 
-    def __init__(
-        self,
-        scope: Scope,
-        receive: Receive,
-        send: Send,
-        save: Callable[[List[Any]], None],
-        max_body_size: int,
-    ):
+    def __init__(self, scope: Scope, receive: Receive, send: Send, radar: "RadarMiddleware"):
         self.recording = Recording(scope.get("radar_request_id"))
         self.scope = scope
         self.root_path = scope.get("root_path", "")
         self.path = scope["path"]
-        self.request_body = CapturedBody(max_body_size)
-        self.response_body = CapturedBody(max_body_size)
+        self.request_body = CapturedBody(radar.max_body_size)
+        self.response_body = CapturedBody(radar.max_body_size)
         self.response_headers: Dict[str, str] = {}
         self.status_code: Optional[int] = None
         self.duration_ms: Optional[float] = None
         self.exception: Optional[CapturedException] = None
         self._receive = receive
         self._send = send
-        self._save = save
+        self._radar = radar
         self._request_stored = False
 
     async def receive(self) -> Message:
@@ -110,13 +111,13 @@ class CapturedExchange:
             with recording_errors_logged():
                 rows = self.take_rows()
                 if rows:
-                    self._save(rows)
+                    self._radar.save(rows)
 
         with anyio.CancelScope(shield=True):
             await run_in_threadpool(save)
 
-    def fail(self, error: Exception, with_sql_parameters: bool) -> None:
-        self.exception = describe_exception(error, with_sql_parameters)
+    def fail(self, error: Exception) -> None:
+        self.exception = describe_exception(error, self._radar.with_sql_parameters)
         self.exception.request_id = self.recording.request_id
         self.exception.created_at = self.recording.started_at
 
@@ -160,6 +161,9 @@ class CapturedExchange:
         headers = decode_headers(self.scope["headers"])
         query = self.scope.get("query_string", b"").decode("latin-1")
         url = f"{base_url(self.scope, headers)}{quote(self.path)}"
+        response_body = self.response_body.text(self.response_headers)
+        if response_body and not self._radar.with_sql_parameters:
+            response_body = hide_sql_parameters(response_body)
         return CapturedRequest(
             request_id=self.recording.request_id,
             trace_id=headers.get("x-trace-id", "")[:64] or None,
@@ -172,7 +176,7 @@ class CapturedExchange:
             body=self.request_body.text(headers),
             status_code=self.status_code,
             response_headers=redact_values(self.response_headers),
-            response_body=self.response_body.text(self.response_headers),
+            response_body=response_body,
             duration_ms=(
                 self.recording.elapsed_ms() if self.duration_ms is None else self.duration_ms
             ),
@@ -201,7 +205,7 @@ class RadarMiddleware:
             await self.app(scope, receive, send)
             return
 
-        exchange = CapturedExchange(scope, receive, send, self.save, self.max_body_size)
+        exchange = CapturedExchange(scope, receive, send, self)
         token = current_recording.set(exchange.recording)
         unanswered = None
         try:
@@ -211,7 +215,7 @@ class RadarMiddleware:
                 exchange.status_code = 500  # unless an exception handler answers something else
                 unanswered = scope.get(_UNANSWERED)
             with recording_errors_logged():
-                exchange.fail(error, self.with_sql_parameters)
+                exchange.fail(error)
             raise
         finally:
             current_recording.reset(token)
@@ -319,7 +323,7 @@ def describe_exception(error: Exception, with_sql_parameters: bool) -> CapturedE
         exception.source = f"{path}:{line}"[:500]
         exception.function = code.co_name[:200]
         exception.code = [
-            [number, text.rstrip("\n")]
+            [number, clean(text).rstrip("\n")]
             for number in range(max(1, line - LINES_AROUND), line + LINES_AROUND + 1)
             if (text := linecache.getline(code.co_filename, number))
         ]

@@ -5,6 +5,7 @@ from typing import List
 
 import httpx
 import pytest
+from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Column, ForeignKey, Integer, String, bindparam, insert, text
@@ -80,14 +81,19 @@ def test_parameters_can_be_left_out(app, db_engine, storage_engine):
     @app.get("/broken")
     def broken():
         with db_engine.connect() as connection:
-            connection.execute(text("SELECT :secret FROM missing"), {"secret": private})
+            connection.execute(text("SELECT :name FROM missing"), {"name": private})
+
+    @app.exception_handler(Exception)
+    def explain(request, error):
+        return PlainTextResponse(str(error), status_code=500)
 
     client = TestClient(app, raise_server_exceptions=False)
-    client.get("/broken")
+    assert private in client.get("/broken").text
 
     request_id = client.get(f"{API}/requests").json()["items"][0]["request_id"]
     details = client.get(f"{API}/requests/{request_id}")
     assert details.json()["exception"]["type"] == "OperationalError"
+    assert "[parameters hidden]" in details.json()["response_body"]
     assert private not in details.text
 
 
