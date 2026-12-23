@@ -1,6 +1,6 @@
 [project]
 name = "fastapi-radar"
-version = "0.3.4"
+version = "0.4.0"
 description = "A debugging dashboard for FastAPI applications with real-time monitoring"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -39,6 +39,7 @@ dependencies = [
     # DuckDB needs pytz to read TIMESTAMPTZ columns
     "pytz",
     "aiosqlite>=0.21.0",
+    "pytz>=2026.1.post1",
 ]
 
 [project.urls]
