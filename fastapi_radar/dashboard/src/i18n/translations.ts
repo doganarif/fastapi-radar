@@ -487,7 +487,7 @@ const en: Translations = {
   nav: {
     dashboard: "Dashboard",
     requests: "Requests",
-    tracking: "Tracking",
+    tracking: "Tracing",
     database: "Database",
     exceptions: "Exceptions",
     performance: "Performance",

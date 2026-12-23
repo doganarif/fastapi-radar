@@ -294,7 +294,9 @@ export function SettingsPage() {
               <span className="text-muted-foreground">
                 {t("settings.about.version")}
               </span>
-              <span className="font-medium">0.2.0</span>
+              <span className="font-medium">
+                {(window as { __RADAR_VERSION__?: string }).__RADAR_VERSION__ ?? "dev"}
+              </span>
             </div>
             <div className="flex items-center justify-between text-sm">
               <span className="text-muted-foreground">
