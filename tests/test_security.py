@@ -50,20 +50,15 @@ def curl(client, requests_seen):
     return export
 
 
-def test_dashboard_serves_no_file_outside_dist(client):
-    outside = PACKAGE_DIR / "traversal_probe.js"
-    outside.write_text("leaked", encoding="utf-8")
-    try:
-        for path in (
-            "..%2f..%2ftraversal_probe.js",
-            "assets/..%2f..%2f..%2ftraversal_probe.js",
-            str(outside),
-        ):
-            response = client.get(f"/__radar/{path}")
-            assert "leaked" not in response.text
-            assert response.status_code == 404
-    finally:
-        outside.unlink()
+@pytest.mark.parametrize(
+    "path",
+    ["..%2f..%2fradar.py", "assets/..%2f..%2f..%2fradar.py", str(PACKAGE_DIR / "radar.py")],
+)
+def test_dashboard_serves_no_file_outside_dist(client, path):
+    response = client.get(f"/__radar/{path}")
+
+    assert response.status_code == 404
+    assert "class Radar" not in response.text
 
 
 def test_dashboard_serves_its_assets_and_pages(client):

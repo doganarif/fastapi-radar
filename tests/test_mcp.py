@@ -99,7 +99,7 @@ def test_list_tools_answer_with_json(app, client, tool):
         ("list_requests", {"limit": 0}, "from 1 to 200"),
         ("list_requests", {"limit": True}, "type integer"),
         ("list_requests", {"color": "red"}, "no argument 'color'"),
-        ("list_requests", {"filter": "color:red"}, "status:500"),
+        ("list_requests", {"filter": "color:red"}, "no filter 'color:'"),
         ("list_calls", {"kind": "ftp"}, "sql, http, llm"),
     ],
 )

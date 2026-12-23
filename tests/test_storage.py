@@ -51,6 +51,23 @@ def captured(number, age=timedelta()):
     ]
 
 
+def test_unusual_text_is_stored_like_any_other(storage_engine):
+    storage.create_tables(storage_engine)
+    store = storage.Storage(storage_engine, max_requests=10, retention_hours=1)
+    unusual = '\'; DROP TABLE "x" \\ \n \t é 😀'
+    request, call = captured(1)
+    request.body, request.headers = unusual, {"a": unusual}
+    call.label, call.detail = "broken \ud83d \0", {"rows": 2**40, "parameters": [unusual]}
+    store.save([request, call])
+
+    with store.session() as session:
+        request, call = session.query(CapturedRequest).one(), session.query(CapturedCall).one()
+        assert (request.body, request.headers) == (unusual, {"a": unusual})
+        assert call.label.startswith("broken ")
+        assert call.detail == {"rows": 2**40, "parameters": [unusual]}
+        assert request.created_at is not None and request.duration_ms == 1
+
+
 def test_sessions_do_not_share_a_transaction(storage_engine):
     Base.metadata.create_all(storage_engine)
     both_open = threading.Barrier(2, timeout=5)

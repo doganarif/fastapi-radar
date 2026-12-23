@@ -65,13 +65,20 @@ def test_filter(shop, requests_seen, filter, paths):
 
 
 @pytest.mark.parametrize(
-    "filter", ["color:red", "has:luck", "status:999", "status:4x4", "slower:x"]
+    "filter, reason",
+    [
+        ("color:red", "There is no filter 'color:'."),
+        ("has:luck", "There is no filter 'has:luck'."),
+        ("status:999", "Use a code such as 404"),
+        ("status:4x4", "Use a code such as 404"),
+        ("slower:x", "Use 200ms or 1.5s"),
+    ],
 )
-def test_wrong_filter_says_what_to_change(client, filter):
+def test_wrong_filter_says_what_to_change(client, filter, reason):
     response = client.get(f"{API}/requests", params={"filter": filter})
 
     assert response.status_code == 400
-    assert "Use" in response.json()["detail"]
+    assert reason in response.json()["detail"]
 
 
 def test_list_shows_where_the_time_went(shop, requests_seen):

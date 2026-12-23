@@ -1,5 +1,6 @@
 """Where Radar keeps what it captured."""
 
+import json
 import logging
 import multiprocessing
 import os
@@ -60,7 +61,10 @@ class Storage:
         """Store what was captured. A storage failure must never fail the app."""
         try:
             with self.session() as session:
-                session.add_all(rows)
+                if self.engine.dialect.name == "duckdb":
+                    _insert_into_duckdb(session, rows)
+                else:
+                    session.add_all(rows)
                 session.commit()
             self._saves += 1
             if self._saves % SAVES_BETWEEN_PRUNES == 0:
@@ -88,6 +92,30 @@ class Storage:
                 return deleted
         finally:
             self._prune_lock.release()
+
+
+def _insert_into_duckdb(session: Session, rows: List[Any]) -> None:
+    """Add rows as one JSON text per table.
+
+    DuckDB needs half a millisecond for each row that comes as parameters, and a request
+    can have a thousand calls.
+    """
+    for model in {type(row): None for row in rows}:
+        table = model.__tablename__
+        names = [name for name in model.__table__.columns.keys() if name != "id"]
+        values = [
+            {name: getattr(row, name) for name in names} for row in rows if type(row) is model
+        ]
+        # DuckDB refuses text with half a surrogate pair.
+        text_of_rows = json.dumps(values, default=str, ensure_ascii=False)
+        text_of_rows = text_of_rows.encode("utf-8", errors="replace").decode()
+        shape = json.dumps([dict.fromkeys(names, "VARCHAR")])
+        session.connection().exec_driver_sql(
+            f"INSERT INTO {table} (id, {', '.join(names)}) "  # nosec B608: no outside input
+            f"SELECT nextval('{table}_id_seq'), {', '.join(f'r.{name}' for name in names)} "
+            f"FROM (SELECT unnest(from_json(?, '{shape}')) AS r)",
+            (text_of_rows,),
+        )
 
 
 def delete_captured_data(session: Session, before: Optional[datetime] = None) -> int:
