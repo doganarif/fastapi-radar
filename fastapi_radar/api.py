@@ -1,11 +1,13 @@
 """API endpoints for FastAPI Radar dashboard."""
 
+import asyncio
+import shlex
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import case, desc, func
 from sqlalchemy.orm import Session
@@ -19,6 +21,8 @@ from .models import (
     Trace,
 )
 from .tracing import TracingManager
+
+REPLAY_TIMEOUT_SECONDS = 30
 
 
 def round_float(value: Optional[float], decimals: int = 2) -> Optional[float]:
@@ -266,34 +270,36 @@ def create_api_router(get_session_context, auth_dependency: Optional[Callable] =
             raise HTTPException(status_code=404, detail="Request not found")
 
         # Build cURL command
-        parts = [f"curl -X {request.method}"]
+        parts = [f"curl -X {shlex.quote(request.method)}"]
 
         # Add headers
         if request.headers:
             for key, value in request.headers.items():
                 if key.lower() not in ["host", "content-length"]:
-                    parts.append(f"-H '{key}: {value}'")
+                    parts.append(f"-H {shlex.quote(f'{key}: {value}')}")
 
         # Add body
         if request.body:
-            parts.append(f"-d '{request.body}'")
+            parts.append(f"-d {shlex.quote(request.body)}")
 
         # Add URL (use full URL if available, otherwise construct from path)
         url = request.url if request.url else request.path
-        parts.append(f"'{url}'")
+        parts.append(shlex.quote(url))
 
         return {"curl": " ".join(parts)}
 
     @router.post("/requests/{request_id}/replay")
     async def replay_request(
         request_id: str,
+        http_request: Request,
         body: Optional[Dict[str, Any]] = None,
         session: Session = Depends(get_db),
     ):
-        """Replay a captured request with optional body override.
+        """Replay a captured request against this app, with optional body override.
 
-        WARNING: This endpoint replays HTTP requests. Use with caution in production.
-        Consider adding authentication and rate limiting.
+        The captured URL contains the client's Host header, so it must never be
+        fetched over the network. The in-process transport keeps the replay inside
+        the app whatever host the URL names.
         """
         request = (
             session.query(CapturedRequest).filter(CapturedRequest.request_id == request_id).first()
@@ -301,18 +307,6 @@ def create_api_router(get_session_context, auth_dependency: Optional[Callable] =
 
         if not request:
             raise HTTPException(status_code=404, detail="Request not found")
-
-        # Security: Validate URL to prevent SSRF attacks
-        # Note: This is basic protection. For production, consider:
-        # 1. Whitelist allowed domains
-        # 2. Add authentication to this endpoint
-        # 3. Add rate limiting
-        # For dev/testing, allow localhost. For production, consider blocking.
-        # Example: Uncomment below to block all internal IPs:
-        # from urllib.parse import urlparse
-        # parsed = urlparse(request.url)
-        # if parsed.hostname in ["localhost", "127.0.0.1", "0.0.0.0", "::1", "::ffff:127.0.0.1"]:
-        #     raise HTTPException(status_code=403, detail="Replay to localhost is disabled")
 
         # Build replay request
         headers = dict(request.headers) if request.headers else {}
@@ -324,15 +318,23 @@ def create_api_router(get_session_context, auth_dependency: Optional[Callable] =
         headers.pop("transfer-encoding", None)
 
         request_body = body if body is not None else request.body
+        transport = httpx.ASGITransport(
+            app=http_request.app,
+            root_path=http_request.scope.get("root_path", ""),
+            raise_app_exceptions=False,
+        )
 
         try:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
-                response = await client.request(
-                    method=request.method,
-                    url=request.url,
-                    headers=headers,
-                    content=(request_body if isinstance(request_body, (str, bytes)) else None),
-                    json=request_body if isinstance(request_body, dict) else None,
+            async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+                response = await asyncio.wait_for(
+                    client.request(
+                        method=request.method,
+                        url=request.url,
+                        headers=headers,
+                        content=(request_body if isinstance(request_body, (str, bytes)) else None),
+                        json=request_body if isinstance(request_body, dict) else None,
+                    ),
+                    timeout=REPLAY_TIMEOUT_SECONDS,
                 )
 
                 # Store the replayed request
@@ -363,6 +365,8 @@ def create_api_router(get_session_context, auth_dependency: Optional[Callable] =
                     "original_duration_ms": request.duration_ms,
                     "new_request_id": replayed_request.request_id,
                 }
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Replay timed out")
         except httpx.RequestError as e:
             raise HTTPException(status_code=500, detail=f"Replay failed: {str(e)}")
 

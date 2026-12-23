@@ -214,7 +214,7 @@ class Radar:
 
     def _setup_dashboard(self, include_in_schema: bool) -> None:
         """Mount dashboard static files."""
-        from fastapi import Depends, Request
+        from fastapi import Depends, HTTPException, Request
         from fastapi.responses import FileResponse
 
         dashboard_dir = Path(__file__).parent / "dashboard" / "dist"
@@ -230,6 +230,8 @@ class Radar:
             print("  npm install")
             print("  npm run build")
             print("=" * 60 + "\n")
+
+        dashboard_root = dashboard_dir.resolve()
 
         # Prepare dependencies list for the route
         dependencies = []
@@ -256,8 +258,10 @@ class Radar:
                     ".ttf",
                 ]
             ):
-                file_path = dashboard_dir / full_path
-                if file_path.exists():
+                file_path = (dashboard_root / full_path).resolve()
+                if not file_path.is_relative_to(dashboard_root):
+                    raise HTTPException(status_code=404, detail="Not Found")
+                if file_path.is_file():
                     return FileResponse(file_path)
 
             index_path = dashboard_dir / "index.html"
