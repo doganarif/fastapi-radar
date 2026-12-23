@@ -97,7 +97,7 @@ class TestAuthenticationIntegration:
 
         # Without token - should fail
         response = client.get("/__radar/api/stats?hours=1")
-        assert response.status_code == 403
+        assert response.status_code in (401, 403)  # 401 since FastAPI 0.122
 
         # With wrong token - should fail
         response = client.get(
