@@ -255,7 +255,7 @@ The `storage_engine` parameter takes precedence over `RADAR_STORAGE_URL`, which 
 
 ### Development Mode with Auto-Reload
 
-DuckDB files can be opened by one process only, and `fastapi dev` or `uvicorn --reload` start several. Radar then keeps its data in memory, so it is gone after a reload. Use `storage_engine` with SQLite or another database to keep it, and also when you run several workers, which otherwise each keep their own.
+Only one process can open a DuckDB file. With `fastapi dev`, `uvicorn --reload`, or when another process already uses the file, Radar keeps its data in memory. It is gone after a reload, and with several workers each shows only its own requests. Use `storage_engine` with SQLite or another database to share and keep the data.
 
 ## Capturing Logs
 

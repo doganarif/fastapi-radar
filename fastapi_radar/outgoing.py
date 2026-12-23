@@ -58,7 +58,8 @@ def _start(
     model = _requested_model(method, path, read_body)
     if model:
         return recording.start_call("llm", model, host=host, url=redact_text(url), model=model)
-    return recording.start_call("http", f"{method.upper()} {host}{path}", url=redact_text(url))
+    label = redact_text(f"{method.upper()} {host}{path}")
+    return recording.start_call("http", label, url=redact_text(url))
 
 
 def _host_and_path(url: str) -> Tuple[str, str]:
@@ -253,18 +254,22 @@ def _token_counts(event: Dict[str, Any]) -> Tuple[int, int]:
     """Input and output tokens as OpenAI, Anthropic and Gemini report them."""
     gemini = event.get("usageMetadata")
     if gemini:
-        written = gemini.get("candidatesTokenCount") or 0
-        return gemini.get("promptTokenCount") or 0, written + (
-            gemini.get("thoughtsTokenCount") or 0
-        )
+        written = _count(gemini, "candidatesTokenCount") + _count(gemini, "thoughtsTokenCount")
+        return _count(gemini, "promptTokenCount"), written
 
     # Streams wrap the usage: OpenAI in "response", Anthropic in "message".
     holder = event.get("response") or event.get("message") or event
     usage = holder.get("usage") if isinstance(holder, dict) else None
     if not isinstance(usage, dict):
         return 0, 0
-    read = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+    read = _count(usage, "prompt_tokens", "input_tokens")
     # Anthropic counts cached input separately, OpenAI includes it.
-    read += usage.get("cache_creation_input_tokens") or 0
-    read += usage.get("cache_read_input_tokens") or 0
-    return read, usage.get("completion_tokens") or usage.get("output_tokens") or 0
+    read += _count(usage, "cache_creation_input_tokens")
+    read += _count(usage, "cache_read_input_tokens")
+    return read, _count(usage, "completion_tokens", "output_tokens")
+
+
+def _count(usage: Dict[str, Any], *names: str) -> int:
+    """The first of these counts that is given."""
+    given = (usage.get(name) for name in names)
+    return next((count for count in given if count and isinstance(count, int)), 0)

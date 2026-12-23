@@ -3,7 +3,7 @@
 import hashlib
 import re
 from functools import lru_cache
-from typing import Any, Dict, Iterable, Mapping, Match, Tuple
+from typing import Any, Dict, Iterable, Iterator, Mapping, Match, Optional, Tuple
 
 REDACTED = "***REDACTED***"
 
@@ -17,16 +17,38 @@ _SECRET_NAMES = {"auth", "cvv", "cvc", "otp", "pin", "ssn"}
 _SECRET_NAMES_IN_URLS = {"key", "sig"}  # too common as names in JSON
 
 # JSON inside a JSON string has backslashes in front of its quotes.
-_QUOTED_NAME = re.compile(r"""(?<!\\)(\\*["'])([\w.\-]{1,100})\1\s{0,20}:\s{0,20}""")
-_FORM_NAME = re.compile(r"""(?:^|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=|%3D)""", re.IGNORECASE)
-_FORM_VALUE = re.compile(r"""[^&\s"'<>]*""")
 _QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
 _BRACKET_OR_QUOTE = re.compile(r"""[\[\]{}]|(?<!\\)(\\*)(["'])""")
-_NUMBER = re.compile(r"-?\d[\d.]*")
+_AFTER_STRING = re.compile(r"""[\s,:;&)}\]"'\\]|\Z""")
+_NUMBER = re.compile(r"-?\d[\d.]*(?![\w\-])")
+# "name": anything, (b"name", b"value"), or name="value" and name: 1 without quotes around the name
+_NAMED_VALUE = re.compile(
+    r"""(?<!\\)(\\*["'])(?P<quoted>[\w.\-]{1,100})\1\s{0,20}"""
+    r"""(?::\s{0,20}(?:b(?=["']))?|,\s{0,20}b(?=["']))"""
+    r"""|(?<![\w.\-<])(?P<bare>[\w.\-]{1,100})\s{0,20}[:=]\s{0,20}(?:b(?=["']))?"""
+    r"""(?=(\\*["'])|-?\d)"""
+)
+# Where validation errors of FastAPI and Pydantic say which field is wrong, and what they got.
+_WRONG_FIELD = re.compile(
+    r"""(?<!\\)(\\*["'])loc\1:\s?[\[(][^\])]{0,200}|(?:^|\n|\\n)[\w.\-]{1,200}(?:\n|\\n)  """
+)
+_WRONG_VALUE = re.compile(r"""(?<!\\)(\\*["'])input\1:\s?|\binput_value=""")
+_WORD = re.compile(r"[\w\-]+")
+_TAG = re.compile(r"<([\w.\-:]{1,100})(?:\s[^<>]{0,500})?>")
+_CLOSING_TAG = re.compile(r"</([\w.\-:]{1,100})>")
+_CUT_CONTENT = re.compile(r"[^<]*\Z")
+_FORM_NAME = re.compile(
+    r"""(?:^|(\s)|[?&"']|%3F|%26)([\w.\-]{1,100})(?:=(?!=)|%3D)""", re.IGNORECASE
+)
+_FORM_VALUE = re.compile(r"""[^&\s"'<>]*""")
+_VALUE_IN_CODE = re.compile(r".*[,)]|\?|:\w+|%s|%\(\w+\)s|\$\d+|\{.*\}|None|True|False")
 _BEARER = re.compile(r"\b(Bearer)\s+[\w\-.~+/]{16,}=*", re.IGNORECASE)
 _JWT = re.compile(r"(?<![\w\-])eyJ[\w\-]+\.[\w\-]+\.[\w\-]*")
 _URL_PASSWORD = re.compile(r"(://[^/\s:@]*:)[^/\s@]+@")
 _SQL_PARAMETERS = re.compile(r"\[parameters: .*\]")
+
+# The start and the end of a secret, and what to put in its place
+Secret = Tuple[int, int, str]
 
 
 def is_sensitive(name: str, in_url: bool = False) -> bool:
@@ -37,69 +59,127 @@ def is_sensitive(name: str, in_url: bool = False) -> bool:
 
 def redact_text(text: str) -> str:
     """Remove secrets from a body, URL, log message or traceback."""
-    text = _redact_form_pairs(_redact_quoted_pairs(text))
+    for find_secrets in (_named_values, _wrong_values, _tag_contents, _form_values):
+        parts, done = [], 0
+        for start, end, replacement in find_secrets(text):
+            parts += [text[done:start], replacement]
+            done = end
+        text = "".join([*parts, text[done:]])
+
     text = _JWT.sub(REDACTED, _BEARER.sub(rf"\1 {REDACTED}", text))
     return _URL_PASSWORD.sub(rf"\1{REDACTED}@", text)
 
 
-def _redact_quoted_pairs(text: str) -> str:
-    """Remove secrets from JSON and from printed dictionaries, also when they are nested."""
-    parts, done, position = [], 0, 0
-    while name := _QUOTED_NAME.search(text, position):
+def _named_values(text: str) -> Iterator[Secret]:
+    """The values of secret names in JSON, GraphQL and printed objects, also nested ones."""
+    position = line_end = 0
+    while name := _NAMED_VALUE.search(text, position):
         position = name.end()
-        if is_sensitive(name[2]):
-            end = _value_end(text, position)
-            if end > position:
-                parts += [text[done:position], name[1], REDACTED, name[1]]
-                position = done = end
-    return "".join([*parts, text[done:]])
+        if not is_sensitive(name["quoted"] or name["bare"]):
+            continue
+
+        limit = len(text)
+        if name["bare"]:
+            if line_end < position:
+                line_end = text.find("\n", position)
+                line_end = limit if line_end < 0 else line_end
+            limit = line_end
+        end = _value_end(text, position, limit)
+        if end is None:
+            # The text was cut inside the value, or in code, this quote closes another string.
+            end = limit if limit == len(text) else position
+        if end > position:
+            quote = name[1] or name[4] or ""
+            yield position, end, f"{quote}{REDACTED}{quote}"
+            position = end
 
 
-def _value_end(text: str, start: int) -> int:
-    """Where the value at ``start`` ends. Bodies may be cut in the middle of one."""
+def _value_end(text: str, start: int, limit: int) -> Optional[int]:
+    """Where the value at ``start`` ends. None if it goes on after ``limit``."""
     opening = _QUOTE.match(text, start)
     if opening:
-        return _string_end(text, opening)
+        return _string_end(text, opening, limit)
     if text[start : start + 1] not in ("[", "{"):
         number = _NUMBER.match(text, start)
         return number.end() if number else start
 
-    depth, position = 0, start
-    while token := _BRACKET_OR_QUOTE.search(text, position):
-        if token[0] in ("[", "{"):
-            depth += 1
-        elif token[0] in ("]", "}"):
-            depth -= 1
-            if not depth:
-                return token.end()
-        else:
-            position = _string_end(text, token)
+    depth = 0
+    position: Optional[int] = start
+    while position and (token := _BRACKET_OR_QUOTE.search(text, position)):
+        if token[2]:
+            position = _string_end(text, token, limit)
             continue
+        depth += 1 if token[0] in ("[", "{") else -1
         position = token.end()
-    return len(text)
+        if not depth:
+            return position
+    return None
 
 
-def _string_end(text: str, opening: Match[str]) -> int:
+def _string_end(text: str, opening: Match[str], limit: int) -> Optional[int]:
     """Where the string that begins with the quote ``opening`` ends."""
     depth = len(opening[1])
-    for quote in _QUOTE.finditer(text, opening.end()):
+    for quote in _QUOTE.finditer(text, opening.end(), limit):
         backslashes = len(quote[1])
         # Any more backslashes than these mean that the quote belongs to the value.
-        if quote[2] == opening[2] and backslashes % (2 * depth + 2) <= depth:
-            return quote.end() if backslashes >= depth else quote.start()
-    return len(text)
+        if quote[2] != opening[2] or backslashes % (2 * depth + 2) > depth:
+            continue
+        # The value ends with a backslash, or this is a quote inside of it in printed JSON.
+        if backslashes > depth and not _AFTER_STRING.match(text, quote.end()):
+            continue
+        return quote.end() if backslashes >= depth else quote.start()
+    return None
 
 
-def _redact_form_pairs(text: str) -> str:
-    parts, done, position = [], 0, 0
+def _wrong_values(text: str) -> Iterator[Secret]:
+    """What validation errors quote as the wrong value of a secret field."""
+    if "input" not in text:
+        return
+    done = 0
+    for field in _WRONG_FIELD.finditer(text):
+        if field.start() < done or not any(map(is_sensitive, _WORD.findall(field[0]))):
+            continue
+        given = _WRONG_VALUE.search(text, field.end())
+        if not given:
+            return
+        done = given.end()
+        end = _value_end(text, done, len(text)) or len(text)
+        if end > done:
+            quote = given[1] or ""
+            yield done, end, f"{quote}{REDACTED}{quote}"
+            done = end
+
+
+def _tag_contents(text: str) -> Iterator[Secret]:
+    """What is between ``<password>`` and ``</password>``."""
+    last_closing = {tag[1]: tag.start() for tag in _CLOSING_TAG.finditer(text)}
+    done = 0
+    for tag in _TAG.finditer(text):
+        start = tag.end()
+        if start < done or not is_sensitive(tag[1].rpartition(":")[2]):
+            continue
+        if last_closing.get(tag[1], -1) >= start:
+            done = text.index(f"</{tag[1]}>", start)
+        else:
+            cut = _CUT_CONTENT.match(text, start)
+            done = cut.end() if cut else start
+        if done > start:
+            yield start, done, REDACTED
+
+
+def _form_values(text: str) -> Iterator[Secret]:
+    """The values of secret names in forms, URLs and ``name=value`` logs."""
+    position = 0
     while name := _FORM_NAME.search(text, position):
         position = name.end()
-        if is_sensitive(name[1], in_url=True):
-            value = _FORM_VALUE.match(text, position)
-            if value and value[0]:
-                parts += [text[done:position], REDACTED]
-                position = done = value.end()
-    return "".join([*parts, text[done:]])
+        after_space = bool(name[1])
+        if not is_sensitive(name[2], in_url=not after_space):
+            continue
+        value = _FORM_VALUE.match(text, position)
+        if not value or not value[0] or (after_space and _VALUE_IN_CODE.fullmatch(value[0])):
+            continue
+        yield position, value.end(), REDACTED
+        position = value.end()
 
 
 def redact_values(values: Mapping[str, str], in_url: bool = False) -> Dict[str, str]:

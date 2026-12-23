@@ -1,11 +1,9 @@
 """Records HTTP requests and responses."""
 
 import linecache
-import logging
 import re
 import traceback
-from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qsl, quote
 
 import anyio
@@ -14,15 +12,17 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .models import MAX_URL_LENGTH, CapturedCall, CapturedException, CapturedRequest
-from .recording import Recording, app_path, current_recording
+from .recording import Recording, app_path, current_recording, recording_errors_logged
 from .utils import decode_headers, hide_sql_parameters, redact_text, redact_values
-
-logger = logging.getLogger("fastapi_radar")
 
 LINES_AROUND = 4  # of code shown around the failing line
 
 _HOST = re.compile(r"([\w.\-]+|\[[\da-fA-F:.]+\])(:\d{1,5})?")
-_TEXT_TYPES = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded", "graphql")
+_TEXT_TYPES = (
+    *("text/", "json", "/xml", "+xml"),
+    *("javascript", "x-www-form-urlencoded", "graphql"),
+)
+_UNANSWERED = "radar_unanswered"  # where the scope keeps exchanges that failed without an answer
 
 
 class CapturedBody:
@@ -59,7 +59,14 @@ class CapturedBody:
 class CapturedExchange:
     """One request and its response, as seen between the server and the app."""
 
-    def __init__(self, scope: Scope, receive: Receive, send: Send, max_body_size: int):
+    def __init__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        save: Callable[[List[Any]], None],
+        max_body_size: int,
+    ):
         self.recording = Recording(scope.get("radar_request_id"))
         self.scope = scope
         self.root_path = scope.get("root_path", "")
@@ -72,6 +79,7 @@ class CapturedExchange:
         self.exception: Optional[CapturedException] = None
         self._receive = receive
         self._send = send
+        self._save = save
         self._request_stored = False
 
     async def receive(self) -> Message:
@@ -81,20 +89,33 @@ class CapturedExchange:
         return message
 
     async def send(self, message: Message) -> None:
+        self.see(message)
+        await self._send(message)
+        if self.duration_ms is not None:
+            await self.store()
+
+    def see(self, message: Message) -> None:
         if message["type"] == "http.response.start":
             self.status_code = message["status"]
             self.response_headers = decode_headers(message.get("headers", []))
         elif message["type"] == "http.response.body":
             self.response_body.add(message.get("body", b""))
+            if not message.get("more_body", False):
+                self.duration_ms = self.recording.elapsed_ms()
 
-        await self._send(message)
+    async def store(self) -> None:
+        """Store what has happened since the last time."""
 
-        if message["type"] == "http.response.body" and not message.get("more_body", False):
-            self.duration_ms = self.recording.elapsed_ms()
+        def save() -> None:
+            with recording_errors_logged():
+                rows = self.take_rows()
+                if rows:
+                    self._save(rows)
+
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(save)
 
     def fail(self, error: Exception, with_sql_parameters: bool) -> None:
-        if self.status_code is None:
-            self.status_code = 500  # what the client gets for an unhandled error
         self.exception = describe_exception(error, with_sql_parameters)
         self.exception.request_id = self.recording.request_id
         self.exception.created_at = self.recording.started_at
@@ -144,7 +165,7 @@ class CapturedExchange:
             trace_id=headers.get("x-trace-id", "")[:64] or None,
             method=self.scope["method"][:10],
             url=redact_text(f"{url}?{query}" if query else url)[:MAX_URL_LENGTH],
-            path=self.path[:MAX_URL_LENGTH],
+            path=redact_text(self.path)[:MAX_URL_LENGTH],
             route=route_template(self.scope, self.root_path),
             query_params=redact_values(dict(parse_qsl(query)), in_url=True) or None,
             headers=redact_values(headers),
@@ -180,35 +201,26 @@ class RadarMiddleware:
             await self.app(scope, receive, send)
             return
 
-        exchange = CapturedExchange(scope, receive, send, self.max_body_size)
-
-        async def send_and_store(message: Message) -> None:
-            await exchange.send(message)
-            if exchange.duration_ms is not None:
-                await self._store(exchange)
-
+        exchange = CapturedExchange(scope, receive, send, self.save, self.max_body_size)
         token = current_recording.set(exchange.recording)
+        unanswered = None
         try:
-            await self.app(scope, exchange.receive, send_and_store)
+            await self.app(scope, exchange.receive, exchange.send)
         except Exception as error:
+            if exchange.status_code is None:
+                exchange.status_code = 500  # unless an exception handler answers something else
+                unanswered = scope.get(_UNANSWERED)
             with recording_errors_logged():
                 exchange.fail(error, self.with_sql_parameters)
             raise
         finally:
             current_recording.reset(token)
-            # Background tasks ran after the response; this stores what they did.
-            await self._store(exchange)
+            if unanswered is None:
+                # Background tasks ran after the response; this stores what they did.
+                await exchange.store()
+            else:
+                unanswered.append(exchange)
             exchange.recording.closed = True
-
-    async def _store(self, exchange: CapturedExchange) -> None:
-        def store() -> None:
-            with recording_errors_logged():
-                rows = exchange.take_rows()
-                if rows:
-                    self.save(rows)
-
-        with anyio.CancelScope(shield=True):
-            await run_in_threadpool(store)
 
     def _is_excluded(self, scope: Scope) -> bool:
         path, root_path = scope["path"], scope.get("root_path", "")
@@ -220,13 +232,35 @@ class RadarMiddleware:
         )
 
 
-@contextmanager
-def recording_errors_logged() -> Iterator[None]:
-    """Whatever goes wrong in Radar, the app must answer as if it was not there."""
-    try:
-        yield
-    except Exception as error:
-        logger.warning("Could not record a request: %s", type(error).__name__)
+class UnhandledErrorMiddleware:
+    """Records the answer to an unhandled error.
+
+    Starlette gives it outside of all middleware that an app can add, so this one has to be
+    put around the finished stack.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The app may be mounted in another one that Radar watches.
+        if scope["type"] != "http" or _UNANSWERED in scope:
+            await self.app(scope, receive, send)
+            return
+
+        unanswered: List[CapturedExchange] = []
+        scope[_UNANSWERED] = unanswered
+
+        async def see_and_send(message: Message) -> None:
+            for exchange in unanswered:
+                exchange.see(message)
+            await send(message)
+
+        try:
+            await self.app(scope, receive, see_and_send)
+        finally:
+            for exchange in unanswered:
+                await exchange.store()
 
 
 def base_url(scope: Scope, headers: Dict[str, str]) -> str:

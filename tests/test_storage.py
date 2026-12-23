@@ -1,11 +1,14 @@
 """Radar's storage copes with load, old databases and failures without harming the app."""
 
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
 from fastapi import Response
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -203,6 +206,25 @@ def test_storage_url_from_the_environment(app, tmp_path, monkeypatch):
     monkeypatch.setenv("RADAR_STORAGE_URL", f"sqlite:///{tmp_path}/radar.db")
 
     assert Radar(app).storage_engine.dialect.name == "sqlite"
+
+
+def test_a_file_another_process_uses_is_left_to_it(app, tmp_path):
+    program = (
+        "import duckdb, sys; file = duckdb.connect(sys.argv[1]); print(1, flush=True); input()"
+    )
+    file = str(tmp_path / "radar.duckdb")
+    with subprocess.Popen(
+        [sys.executable, "-c", program, file], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as other:
+        other.stdout.readline()
+        with pytest.warns(UserWarning, match="Another process uses"):
+            radar = Radar(app, db_path=str(tmp_path))
+        other.communicate(b"\n")
+
+    radar.create_tables()
+    client = TestClient(app)
+    client.get("/")
+    assert len(client.get(f"{API}/requests").json()["items"]) == 1
 
 
 def test_reload_worker_keeps_data_in_memory(app, monkeypatch):

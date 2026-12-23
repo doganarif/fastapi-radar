@@ -218,12 +218,16 @@ export function useApi<Data>(path: string, refreshMs: number | null = null): Loa
   }, [path]);
 
   useEffect(reload, [reload]);
-  useInterval(reload, refreshMs);
+  useInterval(reload, isRejected(state.error) ? null : refreshMs);
   return { data: state.data, error: state.error, current: state.path === path, reload };
 }
 
+export const LIVE_MS = 1500;
+
 const PAGE_SIZE = 100;
 const MAX_ITEMS = 1000;
+/** So many items are read again, as background tasks add to a request after its response. */
+const UNSETTLED_ITEMS = 20;
 
 export interface Feed<Item> {
   items?: Item[];
@@ -281,19 +285,20 @@ export function useFeed<Item extends { id: number }>(
   useEffect(reload, [reload]);
 
   const newest = state.items?.[0]?.id ?? 0;
+  const settled = state.items?.[UNSETTLED_ITEMS]?.id ?? 0;
   useInterval(
     () => {
       if (!state.items) return reload();
       // New items would move the one that someone is about to click.
       if (Date.now() - pointerMoved.current < AIMING_MS) return;
-      load(`&after_id=${newest}`, (page) => {
+      load(`&after_id=${settled}`, (page) => {
         // The data was cleared, the app restarted, or too much happened to catch up on.
         if (page.newest_id < newest || page.has_more) return reload();
         setState((old) => {
           const known = old.items ?? [];
-          const added = page.items.filter((item) => item.id > (known[0]?.id ?? 0));
-          if (!added.length && !old.error) return old;
-          const items = [...added, ...known];
+          const unsettled = known.filter((item) => item.id > settled);
+          if (!old.error && JSON.stringify(unsettled) === JSON.stringify(page.items)) return old;
+          const items = [...page.items, ...known.slice(unsettled.length)];
           return {
             ...old,
             error: undefined,
@@ -304,7 +309,7 @@ export function useFeed<Item extends { id: number }>(
       });
     },
     // A filter that is wrong stays wrong until it is changed.
-    live && state.url === url && !isRejected(state.error) ? 1500 : null,
+    live && state.url === url && !isRejected(state.error) ? LIVE_MS : null,
   );
 
   const loadOlder = () => {

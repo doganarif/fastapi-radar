@@ -14,6 +14,7 @@ from typing import Any, Iterator, List, Optional
 
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import QueuePool
 
@@ -149,8 +150,7 @@ def create_tables(engine: Engine) -> None:
                         )
     except Exception as error:
         # With auto-reload, several processes create the tables at the same time.
-        message = str(error).lower()
-        if "already exists" not in message and "lock" not in message:
+        if "already exists" not in str(error).lower() and not is_locked(error):
             raise
 
 
@@ -184,14 +184,35 @@ def open_default_storage(db_path: Optional[str]) -> Engine:
             "Data will not persist between reloads.",
             UserWarning,
         )
-        storage_url = "duckdb:///:memory:"
-    else:
-        storage_url = f"duckdb:///{duckdb_file(db_path)}"
+        return _open_duckdb(":memory:")
 
+    file = duckdb_file(db_path)
+    engine = _open_duckdb(str(file))
+    try:
+        engine.connect().close()
+    except DBAPIError as error:
+        if not is_locked(error):
+            raise
+        warnings.warn(
+            f"FastAPI Radar: Another process uses '{file}'. "
+            "Using in-memory database, whose data only this process can show.",
+            UserWarning,
+        )
+        return _open_duckdb(":memory:")
+    return engine
+
+
+def _open_duckdb(database: str) -> Engine:
     return create_duckdb_engine(
-        storage_url,
+        f"duckdb:///{database}",
         connect_args={"read_only": False, "config": {"memory_limit": "500mb"}},
     )
+
+
+def is_locked(error: Exception) -> bool:
+    """Whether a database file could not be opened because another process has it open."""
+    message = str(error).lower()
+    return "lock" in message or "used by another process" in message
 
 
 def duckdb_file(db_path: Optional[str]) -> Path:

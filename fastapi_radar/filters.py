@@ -3,7 +3,7 @@
 import re
 from typing import Any, List
 
-from sqlalchemy import ColumnElement, Select, exists, func, not_, or_, select
+from sqlalchemy import ColumnElement, Select, exists, false, func, not_, or_, select
 
 from .models import CapturedCall, CapturedException, CapturedRequest
 
@@ -33,7 +33,8 @@ def parse_filter(text: str) -> List[ColumnElement[bool]]:
             condition = _named_condition(name.lower(), value)
         else:
             continue  # "status:" while the value is still being typed
-        conditions.append(not_(condition) if excluded else condition)
+        # A request without a route is not on route /a, but NULL = '/a' is neither true nor false.
+        conditions.append(not_(func.coalesce(condition, false())) if excluded else condition)
     return conditions
 
 

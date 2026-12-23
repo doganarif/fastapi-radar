@@ -155,6 +155,7 @@ def test_protocol_errors(client, call):
         ("{", -32700),
         ("[]", -32600),
         ('{"id": 1, "method": "x", "params": 1}', -32602),
+        ('{"id": 1, "method": "x", "params": {"_meta": [1]}}', -32602),
     ):
         response = client.post(URL, content=body, headers={"content-type": "application/json"})
         assert (response.status_code, response.json()["error"]["code"]) == (400, code)

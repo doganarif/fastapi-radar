@@ -35,7 +35,7 @@ async def replay(captured: CapturedRequest, caller: Request) -> Dict[str, Any]:
     text = captured.body or ""
     if len(captured.url) >= MAX_URL_LENGTH or _INCOMPLETE_BODY.search(text):
         raise NotReplayable("The request was not stored in full, so it cannot be sent again.")
-    if REDACTED in text or REDACTED in captured.url:
+    if any(REDACTED in part for part in (text, captured.url, captured.path)):
         raise NotReplayable("Secrets were removed from this request, so it cannot be sent again.")
 
     body = text.encode()
@@ -59,12 +59,18 @@ async def replay(captured: CapturedRequest, caller: Request) -> Dict[str, Any]:
             response_complete.set()
 
     scope = _scope(captured, caller, len(body))
+
+    async def run() -> None:
+        nonlocal status_code
+        try:
+            await caller.app(scope, receive, send)
+        except Exception:  # the middleware has recorded it, like for any other request
+            status_code = status_code or 500
+
     try:
-        await asyncio.wait_for(caller.app(scope, receive, send), REPLAY_TIMEOUT_SECONDS)
+        await asyncio.wait_for(run(), REPLAY_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         raise ReplayTimeout(f"The replay took longer than {REPLAY_TIMEOUT_SECONDS} seconds.")
-    except Exception:  # the middleware has recorded it, like for any other request
-        status_code = status_code or 500
     return {"request_id": scope["radar_request_id"], "status_code": status_code}
 
 

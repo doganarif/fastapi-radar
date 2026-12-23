@@ -54,12 +54,12 @@ export function Issues({ place, live }: { place: Place; live: boolean }) {
           </ol>
         </div>
       }
-      detail={<IssueView key={selected.id} issue={selected} />}
+      detail={<IssueView key={selected.id} issue={selected} live={live} />}
     />
   );
 }
 
-function IssueView({ issue }: { issue: Issue }) {
+function IssueView({ issue, live }: { issue: Issue; live: boolean }) {
   const t = useText();
   const [chosen, setChosen] = useState<string>();
   const example = chosen ?? issue.requests[0]?.request_id;
@@ -98,7 +98,7 @@ function IssueView({ issue }: { issue: Issue }) {
           </>
         )}
       </div>
-      {example && <RequestView id={example} />}
+      {example && <RequestView id={example} live={live} />}
     </>
   );
 }

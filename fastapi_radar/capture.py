@@ -1,12 +1,13 @@
 """Records SQL queries through SQLAlchemy events."""
 
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Union
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from .recording import active_recording
+from .recording import active_recording, recording_errors_logged
 from .utils import REDACTED, is_sensitive, redact_text, truncate
 
 MAX_SQL_LENGTH = 5000
@@ -31,24 +32,28 @@ class QueryCapture:
         if recording is None or context is None:
             return
 
-        call = recording.start_call("sql", truncate(statement.strip(), MAX_SQL_LENGTH))
-        if self.capture_parameters and parameters:
-            call.detail["parameters"] = describe_parameters(
-                parameters[0] if many else parameters,
-                names=getattr(context.compiled, "positiontup", None),
-            )
-        if many:
-            call.detail["parameter_sets"] = len(parameters)
-        context._radar_call = (recording, call)
+        with recording_errors_logged():
+            call = recording.start_call("sql", describe_statement(statement))
+            context._radar_call = (recording, call)
+            # "many" is also true for one INSERT whose parameters are the values of all rows.
+            if many and isinstance(parameters, list):
+                call.detail["parameter_sets"] = len(parameters)
+                parameters = parameters[0]
+            if self.capture_parameters and parameters:
+                names = getattr(context.compiled, "positiontup", None)
+                call.detail["parameters"] = describe_parameters(parameters, names)
 
     def _after_execute(
         self, conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
     ) -> None:
         recording, call = getattr(context, "_radar_call", (None, None))
         if recording:
-            recording.finish_call(call)
-            if cursor.rowcount >= 0:  # -1 when the driver does not know
-                call.detail["rows"] = cursor.rowcount
+            with recording_errors_logged():
+                recording.finish_call(call)
+                # SQLite only counts the rows of RETURNING once they are read.
+                unread = conn.dialect.name == "sqlite" and cursor.description
+                if cursor.rowcount >= 0 and not unread:  # -1 when the driver does not know
+                    call.detail["rows"] = cursor.rowcount
 
     def _on_error(self, error: Any) -> None:
         recording, call = getattr(error.execution_context, "_radar_call", (None, None))
@@ -56,12 +61,20 @@ class QueryCapture:
             recording.finish_call(call, error=type(error.original_exception).__name__)
 
 
+@lru_cache(maxsize=1024)
+def describe_statement(statement: str) -> str:
+    return redact_text(truncate(statement.strip(), MAX_SQL_LENGTH))
+
+
 def describe_parameters(
     parameters: Any, names: Optional[List[str]] = None
 ) -> Union[Dict[str, str], List[str]]:
     """Describe the values, without the ones whose names give them away as secrets."""
-    if names and len(names) == len(parameters) and not isinstance(parameters, dict):
-        parameters = dict(zip(names, parameters))
+    if names and not isinstance(parameters, dict):
+        if len(names) == len(parameters):
+            parameters = dict(zip(names, parameters))
+        elif any(is_sensitive(name) for name in names):
+            return [REDACTED]  # the values of several rows, and no telling which is which
     if isinstance(parameters, dict):
         return {
             str(name): REDACTED if is_sensitive(str(name)) else describe_value(value)

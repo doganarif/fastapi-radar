@@ -40,6 +40,34 @@ SECRET = "s3cr3t-value"
         f'{{"query": "token={SECRET}&page=1"}}',
         # A value that ends with a backslash
         f'{{"password": "C:\\\\", "token": "{SECRET}"}}',
+        # A quote in the value, in JSON that Python printed as part of a dictionary
+        str({"payload": json.dumps({"token": f'a"{SECRET}'})}),
+        # Names without quotes
+        f"Signup(email='ada@example.com', password='{SECRET}')",
+        f'mutation {{ login(email: "ada@example.com", password: "{SECRET}") {{ id }} }}',
+        f'{{"query": "mutation {{ login(password: \\"{SECRET}\\") }}"}}',
+        f"SELECT id FROM users WHERE token = '{SECRET}'",
+        f"level=info token={SECRET} page=1",
+        f"DEBUG=1\nAPI_KEY={SECRET}\nPORT=80",
+        "Card(cvv=1234242)",
+        # Bytes, as in a printed ASGI scope
+        f"{{'password': b'{SECRET}'}}",
+        f"[(b'host', b'localhost'), (b'cookie', b'session={SECRET}')]",
+        # XML
+        f"<user><name>Ada</name><password>{SECRET}</password></user>",
+        f'<wsse:Password Type="text">{SECRET}</wsse:Password>',
+        f"<secret><id>1</id><value>{SECRET}</value></secret>",
+        f"<password><![CDATA[{SECRET}]]></password>",
+        f"<user><password>{SECRET}",
+        # Validation errors
+        f'{{"detail":[{{"loc":["body","password"],"msg":"Too short","input":"{SECRET}"}}]}}',
+        f'{{"detail":[{{"loc":["body","card","pin"],"msg":"Too long","input":["{SECRET}"]}}]}}',
+        f'{{"detail":[{{"loc":["body"],"msg":"No dictionary","input":"password={SECRET}"}}]}}',
+        f"[{{'loc': ('body', 'password'), 'msg': 'Too short', 'input': '{SECRET}'}}]",
+        f"1 validation error for Signup\nlogin.password\n  Too short "
+        f"[type=string_too_short, input_value='{SECRET}', input_type=str]",
+        f'{{"detail": "1 validation error for Signup\\npassword\\n  Too short '
+        f"[type=string_too_short, input_value='{SECRET}', input_type=str]\"}}",
     ],
 )
 def test_secrets_are_removed(text):
@@ -56,6 +84,17 @@ def test_secrets_are_removed(text):
         '{"max_tokens": 1000, "tokenizer": "cl100k", "author": "Ada", "pinned": true}',
         "result = sorted(items, key=len)",
         "client = Client(token=settings.token)",
+        "client = Client(host, token=settings.token, timeout=5)",
+        'raise InvalidToken("Invalid token: " + reason)\nInvalidToken: Invalid token: expired',
+        'if token=="":\n    return None',
+        "UPDATE users SET token=?, name=? WHERE id=?",
+        "SELECT id FROM users WHERE token=:token AND active",
+        "User(name='Ada', token=None)",
+        "<Token object at 0x10>, <Token.INT: 1>",
+        "<label for='password'>Password</label><input type='password'>",
+        "Unexpected token in line 5",
+        '{"detail":[{"loc":["body","age"],"msg":"Not a number","input":"abc"}]}',
+        "1 validation error for User\nage\n  Wrong [type=int, input_value='x', input_type=str]",
         "Basic functionality, bearer authentication",
         "http://localhost:8000/orders?page=2",
     ],
@@ -121,6 +160,16 @@ def test_url_parameters_have_more_secret_names():
         '"a": "' * 20_000,
         '"token": [' * 10_000,
         '"token": ' + "[" * 100_000,
+        'token="' * 14_000 + "\n",
+        "".join("token=" + "\\" * depth + "' " for depth in range(440)) + "\n",
+        "<token>" * 14_000,
+        "<token " * 14_000,
+        "<token>" * 7_000 + "</token>" * 6_000,
+        '"loc":["token"]' * 6_000,
+        '"loc":["token"]' * 6_000 + '"input":true',
+        "\ntoken\n  " * 10_000,
+        "\ntoken\n  " * 10_000 + "input_value=",
+        " token=" * 14_000,
     ],
 )
 def test_hostile_text_takes_no_longer_than_ordinary_text(text):

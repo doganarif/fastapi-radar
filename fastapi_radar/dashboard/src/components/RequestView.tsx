@@ -1,5 +1,15 @@
 import { useState } from "react";
-import { ApiError, Call, Log, RequestDetail, Task, callApi, isRejected, useApi } from "../api";
+import {
+  ApiError,
+  Call,
+  LIVE_MS,
+  Log,
+  RequestDetail,
+  Task,
+  callApi,
+  isRejected,
+  useApi,
+} from "../api";
 import { address, follow, goTo } from "../navigation";
 import { formatDateTime, formatMs, formatTime, useText } from "../text";
 import {
@@ -16,11 +26,14 @@ const MAX_STORED_CALLS = 1000;
 const REDACTED = "***REDACTED***";
 const SHOWN_GROUPS = 40;
 
-/** Everything that happened in one request. */
-export function RequestView({ id }: { id: string }) {
+/** Everything that happened in one request, and still happens in its background tasks. */
+export function RequestView({ id, live }: { id: string; live: boolean }) {
   const t = useText();
   const path = `requests/${encodeURIComponent(id)}`;
-  const { data: request, error, current, reload } = useApi<RequestDetail>(path);
+  const { data: request, error, current, reload } = useApi<RequestDetail>(
+    path,
+    live ? LIVE_MS : null,
+  );
   const [refused, setRefused] = useState<{ id: string; status?: number }>();
 
   if (error && !request) {

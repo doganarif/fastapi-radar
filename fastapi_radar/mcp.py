@@ -227,8 +227,9 @@ async def _read(request: Request) -> Dict[str, Any]:
         raise ProtocolError(400, PARSE_ERROR, "The body is not valid JSON")
     if not isinstance(message, dict) or not isinstance(message.get("method"), str):
         raise ProtocolError(400, INVALID_REQUEST, "Send one JSON-RPC request")
-    if not isinstance(message.get("params") or {}, dict):
-        raise ProtocolError(400, INVALID_PARAMS, "params must be an object")
+    params = message.get("params") or {}
+    if not isinstance(params, dict) or not isinstance(params.get("_meta") or {}, dict):
+        raise ProtocolError(400, INVALID_PARAMS, "params and _meta must be objects")
     return message
 
 

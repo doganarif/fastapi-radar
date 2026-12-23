@@ -1,17 +1,39 @@
 """SQL queries, with the request and the line of code they belong to."""
 
+import asyncio
+from typing import List
+
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import bindparam, text
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import Column, ForeignKey, Integer, String, bindparam, insert, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.orm import Session, declarative_base, relationship
 
-from fastapi_radar import Radar
+from fastapi_radar import Radar, capture
 from fastapi_radar.capture import QueryCapture
 from fastapi_radar.recording import MAX_CALLS
 from fastapi_radar.utils import REDACTED, signature
 
 from .conftest import API
+
+
+class Account(declarative_base()):
+    __tablename__ = "accounts"
+    id = Column(Integer, primary_key=True)
+    email = Column(String, unique=True)
+    password = Column(String)
+    parent_id = Column(ForeignKey("accounts.id"))
+    children = relationship("Account")
+
+
+ACCOUNTS = [{"email": f"{number}@example.com", "password": "t0ps3cret"} for number in range(3)]
+UPSERT = sqlite_insert(Account).on_conflict_do_update(
+    index_elements=["email"], set_={"password": "t0ps3cret"}
+)
 
 
 def test_query_is_recorded_with_its_parameters_and_source(app, db_engine, client, last_request):
@@ -94,6 +116,73 @@ def test_executemany_is_one_call(app, db_engine, client, last_request):
     (call,) = last_request()["calls"]
     assert call["detail"]["parameter_sets"] == 2
     assert call["detail"]["rows"] == 2
+
+
+@pytest.mark.parametrize(
+    "add_accounts",
+    [
+        lambda session: session.add_all([Account(**account) for account in ACCOUNTS]),
+        lambda session: session.execute(insert(Account), ACCOUNTS),
+        lambda session: session.scalars(insert(Account).returning(Account.id), ACCOUNTS).all(),
+        lambda session: session.scalars(UPSERT.returning(Account.id), ACCOUNTS).all(),
+    ],
+)
+def test_every_way_to_insert_rows_works_and_hides_secrets(
+    app, db_engine, client, last_request, add_accounts
+):
+    Account.metadata.create_all(db_engine)
+
+    @app.post("/import")
+    def import_accounts():
+        with Session(db_engine) as session:
+            add_accounts(session)
+            session.commit()
+
+    assert client.post("/import").status_code == 200
+
+    request = client.get(f"{API}/requests/{last_request()['request_id']}")
+    assert request.json()["calls"]
+    assert "t0ps3cret" not in request.text
+    with Session(db_engine) as session:
+        assert session.query(Account).count() == 3
+
+
+def test_the_query_runs_when_recording_fails(app, db_engine, client, monkeypatch, caplog):
+    @app.get("/users")
+    def users():
+        with db_engine.connect() as connection:
+            return connection.execute(text("SELECT :one"), {"one": 1}).scalar()
+
+    monkeypatch.setattr(capture, "describe_parameters", lambda *_: 1 / 0)
+
+    assert client.get("/users").json() == 1
+    assert "Could not record a request: ZeroDivisionError" in caplog.text
+
+
+def test_what_started_the_server_is_not_the_source_of_a_query(app, db_engine, last_request):
+    """FastAPI may load relations for the response, after the endpoint has returned."""
+    Account.metadata.create_all(db_engine)
+    session = Session(db_engine)
+    session.add(Account(id=1))
+    session.commit()
+
+    class Family(BaseModel):
+        model_config = ConfigDict(from_attributes=True)
+        children: List[int]
+
+    @app.get("/family", response_model=Family)
+    async def family():
+        return session.get(Account, 1)
+
+    async def serve():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app)) as browser:
+            return await browser.get("http://test/family")
+
+    assert asyncio.run(serve()).json() == {"children": []}
+
+    account, children = last_request()["calls"]
+    assert account["source"].startswith("tests/test_calls.py:")
+    assert children["source"] is None
 
 
 def test_async_queries_know_the_line_that_awaited_them(app, client, last_request, tmp_path):

@@ -1,5 +1,6 @@
 """Regression tests for the dashboard file handler, replay and cURL export."""
 
+import asyncio
 import shlex
 from pathlib import Path
 
@@ -122,6 +123,26 @@ def test_replay_reports_an_endpoint_that_raises(app, client, replay_last):
     assert replay_last()["exception"]["type"] == "ValueError"
 
 
+def test_replay_of_a_slow_endpoint_is_given_up(app, client, requests_seen, monkeypatch):
+    @app.get("/slow")
+    async def slow():
+        await asyncio.sleep(1)
+
+    @app.get("/impatient")
+    async def impatient():
+        raise asyncio.TimeoutError
+
+    client.get("/slow")
+    client.get("/impatient")
+    monkeypatch.setattr("fastapi_radar.replay.REPLAY_TIMEOUT_SECONDS", 0.2)
+
+    timeout_in_app, timeout_of_replay = [
+        client.post(f"{API}/requests/{request['request_id']}/replay") for request in requests_seen()
+    ]
+    assert timeout_in_app.json()["status_code"] == 500
+    assert timeout_of_replay.status_code == 504
+
+
 def test_replay_of_a_stream_ends(app, client, replay_last):
     @app.get("/stream")
     def stream():
@@ -138,6 +159,7 @@ def test_replay_of_a_stream_ends(app, client, replay_last):
         ("/echo", "x" * 20000, "not stored in full"),
         ("/echo", '{"password": "hunter2"}', "Secrets were removed"),
         ("/echo?token=abc", "", "Secrets were removed"),
+        ("/echo/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "", "Secrets were removed"),
     ],
 )
 def test_a_request_that_is_not_complete_is_not_replayed(

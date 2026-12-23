@@ -14,7 +14,7 @@ from .api import create_api_router
 from .capture import QueryCapture
 from .log_handler import RadarLoggingHandler
 from .mcp import create_mcp_router
-from .middleware import RadarMiddleware
+from .middleware import RadarMiddleware, UnhandledErrorMiddleware
 from .models import Base, utcnow
 from .outgoing import capture_outgoing_calls
 from .storage import Storage, create_tables, delete_captured_data, open_default_storage
@@ -66,6 +66,10 @@ class Radar:
             exclude_paths=self.exclude_paths,
             max_body_size=max_body_size,
             with_sql_parameters=capture_sql_bindings,
+        )
+        build_middleware_stack = app.build_middleware_stack
+        app.build_middleware_stack = lambda: (  # type: ignore[method-assign]
+            UnhandledErrorMiddleware(build_middleware_stack())
         )
         if db_engine:
             QueryCapture(capture_parameters=capture_sql_bindings).register(db_engine)

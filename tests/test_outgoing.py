@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from fastapi_radar.utils import REDACTED
+
 from .conftest import API
 
 OPENAI = "https://api.openai.com/v1"
@@ -55,6 +57,12 @@ def test_http_call_without_its_secrets(answer):
     assert call["source"].startswith("tests/test_outgoing.py:")
     assert "pass" not in call["detail"]["url"] and "abc" not in call["detail"]["url"]
     assert "page=2" in call["detail"]["url"]
+
+
+def test_secrets_in_the_path_are_removed(answer):
+    _, call = answer("https://id.example.com/introspect/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOjF9.c2ln")
+
+    assert call["label"] == f"POST id.example.com/introspect/{REDACTED}"
 
 
 def test_connection_error_is_recorded_and_raised(app, httpx, client, last_request):
@@ -167,11 +175,12 @@ def test_streamed_model_calls(answer, path, stream, expected, compressed):
 
 
 @pytest.mark.parametrize("usage", ["many", {"prompt_tokens": "12", "completion_tokens": []}, [1]])
-def test_strange_usage_does_not_break_the_app(answer, usage):
+def test_strange_usage_breaks_neither_the_app_nor_the_dashboard(answer, client, usage):
     body, call = answer(f"{OPENAI}/responses", request={"model": "m"}, json={"usage": usage})
 
     assert json.loads(body) == {"usage": usage}
     assert call["kind"] == "llm"
+    assert client.get(f"{API}/calls", params={"kind": "llm"}).status_code == 200
 
 
 def test_a_post_without_a_model_is_an_http_call(answer):

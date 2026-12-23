@@ -56,6 +56,8 @@ def shop(app, db_engine, client):
         ("slower:60s", []),
         ("slower:0.001ms has:sql", ["/orders"]),
         ("-status:404 -/checkout", ["/orders", "/users/1"]),
+        ("-route:/orders -trace:x", ["/missing", "/checkout", "/users/1"]),
+        ("-has:sql", ["/missing", "/checkout", "/users/1"]),
         ("status:", ["/missing", "/checkout", "/orders", "/users/1"]),
         ("100%_", []),
     ],

@@ -117,7 +117,7 @@ export function Requests({ place, live }: { place: Place; live: boolean }) {
         selected ? (
           <>
             <Back href={address("requests", undefined, { filter })} />
-            <RequestView id={selected} />
+            <RequestView id={selected} live={live} />
           </>
         ) : (
           items && items.length > 0 && <Empty title={t.selectRequest} />

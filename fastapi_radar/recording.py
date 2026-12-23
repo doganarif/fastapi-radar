@@ -1,20 +1,25 @@
 """What happens while one request is served, kept in memory until it is stored."""
 
+import logging
 import os
+import re
 import sys
 import sysconfig
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from time import perf_counter
 from types import FrameType
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from greenlet import getcurrent
 
 from .models import CapturedLog, utcnow
 from .utils import signature
+
+logger = logging.getLogger("fastapi_radar")
 
 MAX_CALLS = 1000
 MAX_LOGS = 1000
@@ -25,6 +30,10 @@ _LIBRARY_DIRS = tuple(
         for name in ("stdlib", "platstdlib", "purelib", "platlib")
     }
     | {os.path.dirname(os.path.realpath(__file__)) + os.sep}
+)
+# Below these on the stack is what started the server or sent the request, not what serves it.
+_OUTSIDE = re.compile(
+    r"fastapi_radar\.middleware|asyncio\.(?:events|runners)|(?:uvicorn|hypercorn|granian)(?:\..+)?"
 )
 
 
@@ -85,6 +94,15 @@ def active_recording() -> Optional[Recording]:
     return None if recording is None or recording.closed or in_radar.get() else recording
 
 
+@contextmanager
+def recording_errors_logged() -> Iterator[None]:
+    """Whatever goes wrong in Radar, the app must answer as if it was not there."""
+    try:
+        yield
+    except Exception as error:
+        logger.warning("Could not record a request: %s", type(error).__name__)
+
+
 @lru_cache(maxsize=4096)
 def app_path(filename: str) -> Optional[str]:
     """The path of a file of the app relative to the working directory, None for library code."""
@@ -106,6 +124,8 @@ def calling_line() -> Optional[str]:
         path = app_path(frame.f_code.co_filename)
         if path:
             return f"{path}:{frame.f_lineno}"
+        if _OUTSIDE.fullmatch(frame.f_globals.get("__name__") or ""):
+            return None
         frame = frame.f_back
         if frame is None and greenlet.parent:
             # SQLAlchemy runs async queries in a greenlet; the app's code is in its parent.

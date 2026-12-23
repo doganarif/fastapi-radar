@@ -4,11 +4,14 @@ import asyncio
 
 import pytest
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from fastapi_radar import Radar
+from fastapi_radar.models import CapturedRequest
+from fastapi_radar.utils import REDACTED
 
 from .conftest import API
 
@@ -78,6 +81,41 @@ def test_unhandled_exception_is_recorded_and_still_raised(app, radar, client, la
     assert "site-packages" not in exception["traceback"]
 
 
+def test_the_answer_of_an_exception_handler_is_recorded(app, client, last_request):
+    @app.exception_handler(Exception)
+    async def sorry(request, error):
+        return JSONResponse({"sorry": True}, status_code=503)
+
+    @app.get("/broken")
+    def broken():
+        raise ValueError("broken")
+
+    assert client.get("/broken").status_code == 503
+
+    request = last_request()
+    assert request["status_code"] == 503
+    assert request["response_body"] == '{"sorry":true}'
+    assert request["exception"]["type"] == "ValueError"
+
+
+def test_errors_of_a_mounted_app_are_recorded_by_both(app, client, last_request, tmp_path):
+    inner = FastAPI()
+    inner_radar = Radar(inner, db_path=str(tmp_path))
+    inner_radar.create_tables()
+    app.mount("/inner", inner)
+
+    @inner.get("/broken")
+    def broken():
+        raise ValueError("broken")
+
+    client.get("/inner/broken")
+
+    assert last_request()["exception"]["type"] == "ValueError"
+    with inner_radar.get_session() as session:
+        assert session.query(CapturedRequest).one().status_code == 500
+    inner_radar.storage_engine.dispose()
+
+
 def test_streamed_response_reaches_the_client_and_is_recorded_whole(app, client, last_request):
     async def numbers():
         for number in range(3):
@@ -142,6 +180,44 @@ def test_bodies_are_cut_or_described_instead_of_stored_whole(app, storage_engine
     )
     assert long == "0123456789... [truncated 3 bytes]"
     assert image == "[20 bytes of image/png]"
+
+
+def test_office_files_are_not_text(app, client, last_request):
+    office = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    @app.get("/report")
+    def report():
+        return Response(b"PK..", media_type=office)
+
+    client.get("/report")
+
+    assert last_request()["response_body"] == f"[4 bytes of {office}]"
+
+
+def test_secrets_in_a_path_are_removed(client, requests_seen):
+    token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
+    client.get(f"/verify/{token}")
+
+    (request,) = requests_seen()
+    assert request["path"] == f"/verify/{REDACTED}"
+    for shown in ("", "/agent", "/curl"):
+        assert token not in client.get(f"{API}/requests/{request['request_id']}{shown}").text
+
+
+@pytest.mark.parametrize("rejected", [{"email": "ada@example.com"}, {}])
+def test_a_rejected_password_is_removed(app, client, last_request, rejected):
+    class Signup(BaseModel):
+        email: str
+        password: str = Field(min_length=12)
+
+    @app.post("/signup")
+    def signup(new: Signup):
+        return new
+
+    answer = client.post("/signup", json={**rejected, "password": "hunter2"})
+
+    assert answer.status_code == 422 and "hunter2" in answer.text
+    assert "hunter2" not in str(last_request())
 
 
 def test_excluded_paths_and_the_dashboard_are_not_recorded(app, storage_engine):
