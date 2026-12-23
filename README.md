@@ -111,7 +111,7 @@ radar = Radar(
 
 ## Securing the Dashboard
 
-By default, FastAPI Radar is accessible without authentication. For production environments, you should add authentication to protect your monitoring dashboard:
+By default, FastAPI Radar is accessible without authentication, and anyone who can open the dashboard can read captured requests and replay them. Set `auth_dependency` before exposing it beyond your own machine:
 
 ### HTTP Basic Authentication
 
@@ -228,14 +228,7 @@ radar = Radar(app, storage_engine=radar_storage)
 radar.create_tables()
 ```
 
-```python
-# Async engine (e.g. asyncpg) is supported too
-from sqlalchemy.ext.asyncio import create_async_engine
-
-radar_storage = create_async_engine("postgresql+asyncpg://user:password@localhost/radar_db")
-radar = Radar(app, storage_engine=radar_storage)
-radar.create_tables()
-```
+`storage_engine` must be a synchronous engine. Async engines are supported for `db_engine`, the database Radar monitors.
 
 You can also set the `RADAR_STORAGE_URL` environment variable to any SQLAlchemy URL and Radar will use it automatically without any code changes:
 
@@ -309,6 +302,10 @@ radar.attach_logger(logger=app_logger, level=logging.WARNING)
 - ✅ Exceptions with stack traces
 - ✅ Request/response bodies and headers
 - ✅ Python log records (via `attach_logger()`)
+
+## Reporting a Vulnerability
+
+Please report security issues privately through [GitHub Security Advisories](https://github.com/doganarif/fastapi-radar/security/advisories/new), not in a public issue.
 
 ## Contributing
 

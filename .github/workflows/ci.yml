@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12']
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
 
     steps:
     - uses: actions/checkout@v4
@@ -35,7 +35,9 @@ jobs:
         python -m pip install --upgrade pip
         pip install -e ".[dev]"
 
+    # Black releases disagree on style and old Pythons get old releases, so check once.
     - name: Format check with Black
+      if: matrix.python-version == '3.14'
       run: |
         black --check fastapi_radar/ tests/
 
