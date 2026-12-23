@@ -1,120 +1,70 @@
 """Background task monitoring for FastAPI Radar."""
 
 import inspect
-import time
+import logging
 import uuid
-from datetime import datetime, timezone
+from contextlib import contextmanager
 from functools import wraps
-from typing import Any, Callable
+from time import perf_counter
+from typing import Any, Callable, Iterator, Optional
 
-from .models import BackgroundTask
+from .models import BackgroundTask, utcnow
+from .recording import current_recording
+
+logger = logging.getLogger("fastapi_radar")
 
 
 def track_background_task(get_session: Callable):
     """Decorator to track background tasks.
 
-    Can optionally accept request_id as kwarg:
-    background_tasks.add_task(my_task, arg1, request_id="abc123")
+    A task added while a request is served belongs to that request::
+
+        @track_background_task(radar.get_session)
+        def send_receipt(order_id: int): ...
     """
 
     def decorator(func: Callable) -> Callable:
         @wraps(func)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            task_id = str(uuid.uuid4())
-            # Extract request_id from kwargs if provided
-            req_id = kwargs.pop("_radar_request_id", None)
-            # Clean task name (just function name, not full module path)
-            task_name = func.__name__
-
-            # Create task record
-            with get_session() as session:
-                task = BackgroundTask(
-                    task_id=task_id,
-                    request_id=req_id,
-                    name=task_name,
-                    status="running",
-                    start_time=datetime.now(timezone.utc),
-                )
-                session.add(task)
-                session.commit()
-
-            start_time = time.time()
-            error = None
-
-            try:
-                result = await func(*args, **kwargs)
-                status = "completed"
-                return result
-            except Exception as e:
-                status = "failed"
-                error = str(e)
-                raise
-            finally:
-                duration_ms = (time.time() - start_time) * 1000
-
-                with get_session() as session:
-                    task = (
-                        session.query(BackgroundTask)
-                        .filter(BackgroundTask.task_id == task_id)
-                        .first()
-                    )
-                    if task:
-                        task.status = status
-                        task.end_time = datetime.now(timezone.utc)
-                        task.duration_ms = duration_ms
-                        task.error = error
-                        session.commit()
+            with _tracked(get_session, func.__name__, kwargs.pop("_radar_request_id", None)):
+                return await func(*args, **kwargs)
 
         @wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            task_id = str(uuid.uuid4())
-            # Extract request_id from kwargs if provided
-            req_id = kwargs.pop("_radar_request_id", None)
-            # Clean task name (just function name, not full module path)
-            task_name = func.__name__
+            with _tracked(get_session, func.__name__, kwargs.pop("_radar_request_id", None)):
+                return func(*args, **kwargs)
 
-            # Create task record
-            with get_session() as session:
-                task = BackgroundTask(
-                    task_id=task_id,
-                    request_id=req_id,
-                    name=task_name,
-                    status="running",
-                    start_time=datetime.now(timezone.utc),
-                )
-                session.add(task)
-                session.commit()
-
-            start_time = time.time()
-            error = None
-
-            try:
-                result = func(*args, **kwargs)
-                status = "completed"
-                return result
-            except Exception as e:
-                status = "failed"
-                error = str(e)
-                raise
-            finally:
-                duration_ms = (time.time() - start_time) * 1000
-
-                with get_session() as session:
-                    task = (
-                        session.query(BackgroundTask)
-                        .filter(BackgroundTask.task_id == task_id)
-                        .first()
-                    )
-                    if task:
-                        task.status = status
-                        task.end_time = datetime.now(timezone.utc)
-                        task.duration_ms = duration_ms
-                        task.error = error
-                        session.commit()
-
-        # Return appropriate wrapper based on function type
-        if inspect.iscoroutinefunction(func):
-            return async_wrapper
-        return sync_wrapper
+        return async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
 
     return decorator
+
+
+@contextmanager
+def _tracked(get_session: Callable, name: str, request_id: Optional[str]) -> Iterator[None]:
+    recording = current_recording.get()
+    task = BackgroundTask(
+        task_id=str(uuid.uuid4()),
+        request_id=request_id or (recording.request_id if recording else None),
+        name=name[:200],
+    )
+    _store(get_session, task)
+    start = perf_counter()
+    try:
+        yield
+    except BaseException as error:  # a cancelled task did not complete either
+        task.error = str(error) or type(error).__name__
+        raise
+    finally:
+        task.end_time = utcnow()
+        task.duration_ms = round((perf_counter() - start) * 1000, 2)
+        _store(get_session, task)
+
+
+def _store(get_session: Callable, task: BackgroundTask) -> None:
+    """A storage failure must never fail the task."""
+    try:
+        with get_session() as session:
+            session.add(task)
+            session.commit()
+    except Exception as error:
+        logger.warning("Could not store a background task: %s", type(error).__name__)

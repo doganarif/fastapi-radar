@@ -1,28 +1,37 @@
 """Storage models for FastAPI Radar."""
 
 from datetime import datetime, timezone
-from typing import Optional
 
 from sqlalchemy import JSON, Column, DateTime, Float, Integer, Sequence, String, Text
-
-try:
-    from sqlalchemy.orm import declarative_base
-except ImportError:
-    from sqlalchemy.ext.declarative import declarative_base
-
-from sqlalchemy.orm import Session, foreign, relationship  # noqa: F401
+from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
+
+MAX_URL_LENGTH = 500
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def primary_key(table: str) -> Column:
+    return Column(Integer, Sequence(f"{table}_id_seq"), primary_key=True, index=True)
+
+
+def timestamp() -> Column:
+    return Column(DateTime(timezone=True), default=utcnow, index=True)
 
 
 class CapturedRequest(Base):
     __tablename__ = "radar_requests"
 
-    id = Column(Integer, Sequence("radar_requests_id_seq"), primary_key=True, index=True)
+    id = primary_key(__tablename__)
     request_id = Column(String(36), unique=True, index=True, nullable=False)
+    trace_id = Column(String(64))  # the caller's x-trace-id, when it sent one
     method = Column(String(10), nullable=False)
-    url = Column(String(500), nullable=False)
-    path = Column(String(500), nullable=False)
+    url = Column(String(MAX_URL_LENGTH), nullable=False)
+    path = Column(String(MAX_URL_LENGTH), nullable=False)
+    route = Column(String(MAX_URL_LENGTH))  # the path template, e.g. /orders/{order_id}
     query_params = Column(JSON)
     headers = Column(JSON)
     body = Column(Text)
@@ -31,150 +40,45 @@ class CapturedRequest(Base):
     response_headers = Column(JSON)
     duration_ms = Column(Float)
     client_ip = Column(String(50))
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
-
-    queries = relationship(
-        "CapturedQuery",
-        back_populates="request",
-        primaryjoin="CapturedRequest.request_id == foreign(CapturedQuery.request_id)",
-        cascade="all, delete-orphan",
-    )
-    exceptions = relationship(
-        "CapturedException",
-        back_populates="request",
-        primaryjoin=("CapturedRequest.request_id == foreign(CapturedException.request_id)"),
-        cascade="all, delete-orphan",
-    )
+    created_at = timestamp()
 
 
-class CapturedQuery(Base):
-    __tablename__ = "radar_queries"
+class CapturedCall(Base):
+    """One SQL query, outgoing HTTP call or model call made while serving a request."""
 
-    id = Column(Integer, Sequence("radar_queries_id_seq"), primary_key=True, index=True)
-    request_id = Column(String(36), index=True)
-    sql = Column(Text, nullable=False)
-    parameters = Column(JSON)
-    duration_ms = Column(Float)
-    rows_affected = Column(Integer)
-    connection_name = Column(String(100))
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
+    __tablename__ = "radar_calls"
 
-    request = relationship(
-        "CapturedRequest",
-        back_populates="queries",
-        primaryjoin="foreign(CapturedQuery.request_id) == CapturedRequest.request_id",
-    )
+    id = primary_key(__tablename__)
+    request_id = Column(String(36), index=True, nullable=False)
+    kind = Column(String(10), nullable=False)  # sql, http or llm
+    label = Column(Text, nullable=False)
+    signature = Column(String(16), index=True, nullable=False)  # same for calls that differ in data
+    start_ms = Column(Float(53), nullable=False)
+    duration_ms = Column(Float(53), nullable=False)
+    source = Column(String(500))  # the line of app code that made the call
+    error = Column(Text)
+    detail = Column(JSON)
+    created_at = timestamp()
 
 
 class CapturedException(Base):
     __tablename__ = "radar_exceptions"
 
-    id = Column(Integer, Sequence("radar_exceptions_id_seq"), primary_key=True, index=True)
+    id = primary_key(__tablename__)
     request_id = Column(String(36), index=True)
     exception_type = Column(String(100), nullable=False)
     exception_value = Column(Text)
     traceback = Column(Text, nullable=False)
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
-
-    request = relationship(
-        "CapturedRequest",
-        back_populates="exceptions",
-        primaryjoin=("foreign(CapturedException.request_id) == CapturedRequest.request_id"),
-    )
-
-
-class Trace(Base):
-    __tablename__ = "radar_traces"
-
-    trace_id = Column(String(32), primary_key=True, index=True)
-    service_name = Column(String(100), index=True)
-    operation_name = Column(String(200))
-    start_time = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
-    end_time = Column(DateTime(timezone=True))
-    duration_ms = Column(Float)
-    span_count = Column(Integer, default=0)
-    status = Column(String(20), default="ok")
-    tags = Column(JSON)
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
-
-    spans = relationship(
-        "Span",
-        back_populates="trace",
-        primaryjoin="Trace.trace_id == foreign(Span.trace_id)",
-        cascade="all, delete-orphan",
-    )
-
-
-class Span(Base):
-    __tablename__ = "radar_spans"
-
-    span_id = Column(String(16), primary_key=True, index=True)
-    trace_id = Column(String(32), index=True)
-    parent_span_id = Column(String(16), index=True, nullable=True)
-    operation_name = Column(String(200), nullable=False)
-    service_name = Column(String(100), index=True)
-    span_kind = Column(String(20), default="server")
-    start_time = Column(DateTime(timezone=True), nullable=False, index=True)
-    end_time = Column(DateTime(timezone=True))
-    duration_ms = Column(Float)
-    status = Column(String(20), default="ok")
-    tags = Column(JSON)
-    logs = Column(JSON)
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
-
-    trace = relationship(
-        "Trace",
-        back_populates="spans",
-        primaryjoin="foreign(Span.trace_id) == Trace.trace_id",
-    )
-
-
-class SpanRelation(Base):
-    __tablename__ = "radar_span_relations"
-
-    id = Column(Integer, Sequence("radar_span_relations_id_seq"), primary_key=True, index=True)
-    trace_id = Column(String(32), index=True)
-    parent_span_id = Column(String(16), index=True)
-    child_span_id = Column(String(16), index=True)
-    depth = Column(Integer, default=0)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-
-
-class BackgroundTask(Base):
-    __tablename__ = "radar_background_tasks"
-
-    id = Column(Integer, Sequence("radar_background_tasks_id_seq"), primary_key=True, index=True)
-    task_id = Column(String(36), unique=True, index=True, nullable=False)
-    request_id = Column(String(36), index=True, nullable=True)
-    name = Column(String(200), nullable=False)
-    status = Column(
-        String(20), default="pending", index=True
-    )  # pending, running, completed, failed
-    start_time = Column(DateTime(timezone=True), index=True)
-    end_time = Column(DateTime(timezone=True))
-    duration_ms = Column(Float)
-    error = Column(Text)
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
+    source = Column(String(500))  # the innermost line of app code
+    function = Column(String(200))
+    code = Column(JSON)  # the lines around it, as [number, text]
+    created_at = timestamp()
 
 
 class CapturedLog(Base):
     __tablename__ = "radar_logs"
 
-    id = Column(Integer, Sequence("radar_logs_id_seq"), primary_key=True, index=True)
+    id = primary_key(__tablename__)
     logger_name = Column(String(200), index=True)
     level = Column(String(20), index=True)
     message = Column(Text, nullable=False)
@@ -184,31 +88,18 @@ class CapturedLog(Base):
     thread_name = Column(String(100))
     exc_info = Column(Text)
     request_id = Column(String(36), index=True, nullable=True)
-    created_at = Column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
-    )
+    created_at = timestamp()
 
 
-def delete_captured_data(session: Session, before: Optional[datetime] = None) -> int:
-    """Delete everything Radar captured, or only what is older than ``before``.
+class BackgroundTask(Base):
+    __tablename__ = "radar_background_tasks"
 
-    Returns the number of deleted requests.
-    """
-    deleted = {}
-    for model in (
-        CapturedRequest,
-        CapturedQuery,
-        CapturedException,
-        CapturedLog,
-        Trace,
-        Span,
-        SpanRelation,
-        BackgroundTask,
-    ):
-        query = session.query(model)
-        if before is not None:
-            query = query.filter(model.created_at < before)
-        deleted[model] = query.delete(synchronize_session=False)
-
-    session.commit()
-    return deleted[CapturedRequest]
+    id = primary_key(__tablename__)
+    task_id = Column(String(36), unique=True, index=True, nullable=False)
+    request_id = Column(String(36), index=True, nullable=True)
+    name = Column(String(200), nullable=False)
+    # Set when the task ends. DuckDB before 1.2 can only update columns without an index.
+    end_time = Column(DateTime(timezone=True))
+    duration_ms = Column(Float)
+    error = Column(Text)
+    created_at = timestamp()

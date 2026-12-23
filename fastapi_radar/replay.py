@@ -1,0 +1,91 @@
+"""Sends a captured request to the app again.
+
+The request is handed to the app in-process. The captured URL contains the client's Host
+header, so it must never be fetched over the network.
+"""
+
+import asyncio
+import re
+import uuid
+from typing import Any, Dict, Optional
+from urllib.parse import unquote, urlsplit
+
+from starlette.requests import Request
+from starlette.types import Message, Scope
+
+from .models import MAX_URL_LENGTH, CapturedRequest
+from .utils import REDACTED
+
+REPLAY_TIMEOUT_SECONDS = 30
+
+_INCOMPLETE_BODY = re.compile(r"\.\.\. \[truncated \d+ bytes\]\Z|\A\[\d+ bytes of .*\]\Z")
+_NOT_REPLAYED = {"host", "content-length", "connection", "keep-alive", "transfer-encoding"}
+
+
+class NotReplayable(Exception):
+    """The message tells the person who asked for the replay why there is none."""
+
+
+async def replay(captured: CapturedRequest, caller: Request) -> Dict[str, Any]:
+    """Run the captured request through the app that serves ``caller``."""
+    if len(captured.url) >= MAX_URL_LENGTH or _INCOMPLETE_BODY.search(captured.body or ""):
+        raise NotReplayable("The request was not stored in full, so it cannot be sent again.")
+
+    body = (captured.body or "").encode()
+    status_code: Optional[int] = None
+    body_sent = False
+    response_complete = asyncio.Event()
+
+    async def receive() -> Message:
+        nonlocal body_sent
+        if body_sent:  # whoever asks again is waiting for the client to leave
+            await response_complete.wait()
+            return {"type": "http.disconnect"}
+        body_sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: Message) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+        elif message["type"] == "http.response.body" and not message.get("more_body", False):
+            response_complete.set()
+
+    scope = _scope(captured, caller, len(body))
+    try:
+        await asyncio.wait_for(caller.app(scope, receive, send), REPLAY_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        raise NotReplayable(f"The replay took longer than {REPLAY_TIMEOUT_SECONDS} seconds.")
+    except Exception:  # the middleware has recorded it, like for any other request
+        status_code = status_code or 500
+    return {"request_id": scope["radar_request_id"], "status_code": status_code}
+
+
+def _scope(captured: CapturedRequest, caller: Request, content_length: int) -> Scope:
+    url = urlsplit(str(captured.url))
+    headers = [("host", url.netloc), ("content-length", str(content_length))]
+    for name, value in (captured.headers or {}).items():
+        if name in _NOT_REPLAYED:
+            continue
+        if REDACTED in value:
+            # Secrets are never stored. The person replaying uses their own, or none.
+            value = caller.headers.get(name)
+        if value is not None:
+            headers.append((name, value))
+
+    return {
+        "type": "http",
+        "asgi": caller.scope.get("asgi", {"version": "3.0"}),
+        "http_version": "1.1",
+        "method": captured.method,
+        "scheme": url.scheme,
+        "path": unquote(url.path),
+        "raw_path": url.path.encode(),
+        "query_string": url.query.encode(),
+        "root_path": caller.scope.get("root_path", ""),
+        "headers": [(name.encode("latin-1"), value.encode("latin-1")) for name, value in headers],
+        "client": caller.scope.get("client"),
+        "server": caller.scope.get("server"),
+        "state": caller.scope.get("state", {}),
+        "radar_request_id": str(uuid.uuid4()),
+    }

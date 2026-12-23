@@ -1,222 +1,263 @@
-"""Middleware for capturing HTTP requests and responses."""
+"""Records HTTP requests and responses."""
 
-import json
-import logging
-import time
+import linecache
+import re
 import traceback
-import uuid
-from contextvars import ContextVar
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import parse_qsl
 
-from sqlalchemy.exc import SQLAlchemyError
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import Response
+import anyio
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import HTTPConnection
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .models import CapturedException, CapturedRequest
-from .tracing import TraceContext, TracingManager, create_trace_context, set_trace_context
-from .utils import get_client_ip, redact_sensitive_data, serialize_headers, truncate_body
+from .models import MAX_URL_LENGTH, CapturedCall, CapturedException, CapturedRequest
+from .recording import Recording, app_path, current_recording
+from .utils import decode_headers, redact_text, redact_values
 
-logger = logging.getLogger("fastapi_radar")
+LINES_AROUND = 4  # of code shown around the failing line
 
-request_context: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
+_TEXT_TYPES = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded", "graphql")
+_SQL_PARAMETERS = re.compile(r"\[parameters: .*\]")
 
 
-class RadarMiddleware(BaseHTTPMiddleware):
-    def __init__(
-        self,
-        app,
-        get_session: Callable,
-        exclude_paths: list[str] = None,
-        max_body_size: int = 10000,
-        capture_response_body: bool = True,
-        enable_tracing: bool = True,
-        service_name: str = "fastapi-app",
-    ):
-        super().__init__(app)
-        self.get_session = get_session
-        self.exclude_paths = exclude_paths or []
-        self.max_body_size = max_body_size
-        self.capture_response_body = capture_response_body
-        self.enable_tracing = enable_tracing
-        self.service_name = service_name
-        self.tracing_manager = TracingManager(get_session) if enable_tracing else None
+class CapturedBody:
+    """Keeps the beginning of a body while it streams past."""
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        if self._should_skip(request):
-            return await call_next(request)
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.size = 0
+        self._chunks: List[bytes] = []
+        self._kept = 0
 
-        request_id = str(uuid.uuid4())
-        request_context.set(request_id)
-        start_time = time.time()
+    def add(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        if self._kept < self.limit:
+            self._chunks.append(chunk[: self.limit - self._kept])
+            self._kept += len(self._chunks[-1])
 
-        # Create tracing context for this request
-        trace_ctx = None
-        root_span_id = None
+    def text(self, headers: Dict[str, str]) -> Optional[str]:
+        if not self.size:
+            return None
 
-        if self.enable_tracing and self.tracing_manager:
-            existing_trace_id = request.headers.get("x-trace-id")
-            parent_span_id = request.headers.get("x-parent-span-id")
+        content_type = headers.get("content-type", "text/plain")
+        encoding = headers.get("content-encoding", "identity")
+        if encoding != "identity" or not any(kind in content_type for kind in _TEXT_TYPES):
+            described = content_type if encoding == "identity" else f"{encoding} {content_type}"
+            return f"[{self.size} bytes of {described}]"
 
-            if existing_trace_id:
-                # Child span for existing trace
-                trace_ctx = TraceContext(existing_trace_id, self.service_name)
-            else:
-                # Create a new trace
-                trace_ctx = create_trace_context(self.service_name)
+        body = redact_text(b"".join(self._chunks).decode("utf-8", errors="ignore"))
+        if self.size > self._kept:
+            body += f"... [truncated {self.size - self._kept} bytes]"
+        return body
 
-            # Set tracing context
-            set_trace_context(trace_ctx)
 
-            # Create root span
-            root_span_id = trace_ctx.create_span(
-                operation_name=f"{request.method} {request.url.path}",
-                parent_span_id=parent_span_id,
-                span_kind="server",
-                tags={
-                    "http.method": request.method,
-                    "http.url": str(request.url),
-                    "http.path": request.url.path,
-                    "http.query": (str(request.query_params) if request.query_params else None),
-                    "user_agent": request.headers.get("user-agent"),
-                    "request_id": request_id,
-                },
+class CapturedExchange:
+    """One request and its response, as seen between the server and the app."""
+
+    def __init__(self, scope: Scope, receive: Receive, send: Send, max_body_size: int):
+        self.recording = Recording(scope.get("radar_request_id"))
+        self.scope = scope
+        self.root_path = scope.get("root_path", "")
+        self.path = scope["path"]
+        self.request_body = CapturedBody(max_body_size)
+        self.response_body = CapturedBody(max_body_size)
+        self.response_headers: Dict[str, str] = {}
+        self.status_code: Optional[int] = None
+        self.duration_ms: Optional[float] = None
+        self.exception: Optional[CapturedException] = None
+        self._receive = receive
+        self._send = send
+        self._request_stored = False
+
+    async def receive(self) -> Message:
+        message = await self._receive()
+        if message["type"] == "http.request":
+            self.request_body.add(message.get("body", b""))
+        return message
+
+    async def send(self, message: Message) -> None:
+        if message["type"] == "http.response.start":
+            self.status_code = message["status"]
+            self.response_headers = decode_headers(message.get("headers", []))
+        elif message["type"] == "http.response.body":
+            self.response_body.add(message.get("body", b""))
+
+        await self._send(message)
+
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            self.duration_ms = self.recording.elapsed_ms()
+
+    def fail(self, error: Exception, with_sql_parameters: bool) -> None:
+        if self.status_code is None:
+            self.status_code = 500  # what the client gets for an unhandled error
+        self.exception = describe_exception(error, with_sql_parameters)
+        self.exception.request_id = self.recording.request_id
+        self.exception.created_at = self.recording.started_at
+
+    def take_rows(self) -> List[Any]:
+        """The rows that have not been stored yet."""
+        rows: List[Any] = []
+        if not self._request_stored:
+            self._request_stored = True
+            rows.append(self._request_row())
+
+        recording = self.recording
+        for call in recording.calls:
+            rows.append(
+                CapturedCall(
+                    request_id=recording.request_id,
+                    created_at=recording.started_at,
+                    kind=call.kind,
+                    label=call.label,
+                    signature=call.signature,
+                    source=call.source,
+                    error=call.error,
+                    detail=call.detail,
+                    start_ms=call.start_ms,
+                    duration_ms=(
+                        recording.elapsed_ms() - call.start_ms
+                        if call.duration_ms is None
+                        else call.duration_ms
+                    ),
+                )
             )
+        rows.extend(recording.logs)
+        recording.calls, recording.logs = [], []
 
-            trace_ctx.set_current_span(root_span_id)
+        if self.exception:
+            rows.append(self.exception)
+            self.exception = None
+        return rows
 
-        request_body = await self._get_request_body(request)
-
-        captured_request = CapturedRequest(
-            request_id=request_id,
-            method=request.method,
-            url=str(request.url)[:500],
-            path=request.url.path[:500],
-            query_params=dict(request.query_params) if request.query_params else None,
-            headers=serialize_headers(request.headers),
-            body=(
-                redact_sensitive_data(truncate_body(request_body, self.max_body_size))
-                if request_body
-                else None
+    def _request_row(self) -> CapturedRequest:
+        connection = HTTPConnection(self.scope)
+        headers = decode_headers(self.scope["headers"])
+        query = self.scope.get("query_string", b"").decode("latin-1")
+        return CapturedRequest(
+            request_id=self.recording.request_id,
+            trace_id=headers.get("x-trace-id", "")[:64] or None,
+            method=self.scope["method"][:10],
+            url=redact_text(str(connection.url))[:MAX_URL_LENGTH],
+            path=self.path[:MAX_URL_LENGTH],
+            route=route_template(self.scope, self.root_path),
+            query_params=redact_values(dict(parse_qsl(query))) or None,
+            headers=redact_values(headers),
+            body=self.request_body.text(headers),
+            status_code=self.status_code,
+            response_headers=redact_values(self.response_headers),
+            response_body=self.response_body.text(self.response_headers),
+            duration_ms=(
+                self.recording.elapsed_ms() if self.duration_ms is None else self.duration_ms
             ),
-            client_ip=get_client_ip(request),
+            client_ip=client_ip(connection, headers),
+            created_at=self.recording.started_at,
         )
 
-        response = None
-        exception_data = None
 
-        try:
-            response = await call_next(request)
-
-            captured_request.status_code = response.status_code
-            captured_request.response_headers = serialize_headers(response.headers)
-
-            if self.capture_response_body:
-                body_iterator = response.body_iterator
-
-                async def capture_response():
-                    response_body = ""
-                    capturing = True
-                    async for chunk in body_iterator:
-                        yield chunk
-                        if capturing:
-                            response_body += chunk.decode("utf-8", errors="ignore")
-                            try:
-                                with self.get_session() as session:
-                                    captured_request.response_body = redact_sensitive_data(
-                                        truncate_body(response_body, self.max_body_size)
-                                    )
-                                    session.add(captured_request)
-                                    session.commit()
-                            except SQLAlchemyError:
-                                # CapturedRequest record has been deleted.
-                                capturing = False
-                            else:
-                                capturing = len(response_body) < self.max_body_size
-
-                # Swap the iterator only: rebuilding the response would drop repeated
-                # headers such as Set-Cookie.
-                response.body_iterator = capture_response()
-
-        except Exception as e:
-            captured_request.status_code = 500  # what the client gets for an unhandled error
-            exception_data = CapturedException(
-                request_id=request_id,
-                exception_type=type(e).__name__,
-                exception_value=str(e),
-                traceback=traceback.format_exc(),
-            )
-
-            # Record exception in span
-            if trace_ctx and root_span_id:
-                trace_ctx.add_span_log(
-                    root_span_id,
-                    f"Exception occurred: {str(e)}",
-                    level="error",
-                    exception_type=type(e).__name__,
-                )
-
-            raise
-
-        finally:
-            duration = round((time.time() - start_time) * 1000, 2)
-            captured_request.duration_ms = duration
-
-            # Finish span tracking
-            if trace_ctx and root_span_id:
-                status = "error" if exception_data else "ok"
-                trace_ctx.finish_span(
-                    root_span_id,
-                    status=status,
-                    tags={
-                        "http.status_code": response.status_code if response else None,
-                        "duration_ms": duration,
-                    },
-                )
-
-            self._persist(captured_request, exception_data, trace_ctx)
-            request_context.set(None)
-
-        return response
-
-    def _persist(
+class RadarMiddleware:
+    def __init__(
         self,
-        captured_request: CapturedRequest,
-        exception_data: Optional[CapturedException],
-        trace_ctx: Optional[TraceContext],
-    ) -> None:
-        """Store what was captured. A storage failure must never fail the app's request."""
+        app: ASGIApp,
+        save: Callable[[List[Any]], None],
+        exclude_paths: List[str],
+        max_body_size: int = 10000,
+        with_sql_parameters: bool = True,
+    ):
+        self.app = app
+        self.save = save
+        self.exclude_paths = tuple(exclude_paths)
+        self.max_body_size = max_body_size
+        self.with_sql_parameters = with_sql_parameters
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or self._is_excluded(scope):
+            await self.app(scope, receive, send)
+            return
+
+        exchange = CapturedExchange(scope, receive, send, self.max_body_size)
+
+        async def send_and_store(message: Message) -> None:
+            await exchange.send(message)
+            if exchange.duration_ms is not None:
+                await self._store(exchange)
+
+        token = current_recording.set(exchange.recording)
         try:
-            with self.get_session() as session:
-                session.add(captured_request)
-                if exception_data:
-                    session.add(exception_data)
-                session.commit()
+            await self.app(scope, exchange.receive, send_and_store)
+        except Exception as error:
+            exchange.fail(error, self.with_sql_parameters)
+            raise
+        finally:
+            current_recording.reset(token)
+            # Background tasks ran after the response; this stores what they did.
+            await self._store(exchange)
+            exchange.recording.closed = True
 
-            if trace_ctx and self.tracing_manager:
-                self.tracing_manager.save_trace_context(trace_ctx)
-        except SQLAlchemyError as error:
-            # The error text carries the SQL parameters, i.e. the captured body and headers.
-            logger.warning("Could not store a captured request: %s", type(error).__name__)
+    async def _store(self, exchange: CapturedExchange) -> None:
+        rows = exchange.take_rows()
+        if rows:
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self.save, rows)
 
-    def _should_skip(self, request: Request) -> bool:
-        path = request.url.path
-        for exclude_path in self.exclude_paths:
-            if path.startswith(exclude_path):
-                return True
-        return False
+    def _is_excluded(self, scope: Scope) -> bool:
+        path, root_path = scope["path"], scope.get("root_path", "")
+        if path.startswith(self.exclude_paths):
+            return True
+        # Some servers put the prefix of a proxy in front of the path.
+        return path.startswith(f"{root_path}/") and path[len(root_path) :].startswith(
+            self.exclude_paths
+        )
 
-    async def _get_request_body(self, request: Request) -> Optional[str]:
-        try:
-            body = await request.body()
-            if body:
-                content_type = request.headers.get("content-type", "")
-                if "application/json" in content_type:
-                    try:
-                        return json.dumps(json.loads(body), indent=2)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        pass
-                return body.decode("utf-8", errors="ignore")
-        except Exception:  # nosec B110 - Intentionally silent for body parsing failures
-            pass
+
+def route_template(scope: Scope, root_path: str) -> Optional[str]:
+    """The path of the matched route, e.g. ``/orders/{order_id}``."""
+    # Recent FastAPI versions keep the prefix of an included router out of the route itself.
+    route = scope.get("fastapi", {}).get("effective_route_context") or scope.get("route")
+    path = getattr(route, "path", None)
+    if path is None:
         return None
+    mounted_at = scope.get("root_path", "")[len(root_path) :]
+    return f"{mounted_at}{path}"[:MAX_URL_LENGTH]
+
+
+def client_ip(connection: HTTPConnection, headers: Dict[str, str]) -> str:
+    forwarded = headers.get("x-forwarded-for", "").split(",")[0].strip()
+    direct = connection.client.host if connection.client else "unknown"
+    return (forwarded or headers.get("x-real-ip") or direct)[:50]
+
+
+def describe_exception(error: Exception, with_sql_parameters: bool) -> CapturedException:
+    """Turn an exception into a row, with the code around the innermost line of the app."""
+
+    def clean(text: str) -> str:
+        if not with_sql_parameters:
+            text = _SQL_PARAMETERS.sub("[parameters hidden]", text)
+        return redact_text(text)
+
+    # The frames before the app's first line are only the server calling it.
+    start = error.__traceback__
+    while start and not app_path(start.tb_frame.f_code.co_filename):
+        start = start.tb_next
+    trace = traceback.format_exception(type(error), error, start or error.__traceback__)
+    exception = CapturedException(
+        exception_type=type(error).__name__[:100],
+        exception_value=clean(str(error)),
+        traceback=clean("".join(trace)),
+    )
+
+    app_frames = [
+        (path, frame.f_code, line)
+        for frame, line in traceback.walk_tb(start)
+        if (path := app_path(frame.f_code.co_filename))
+    ]
+    if app_frames:
+        path, code, line = app_frames[-1]
+        exception.source = f"{path}:{line}"[:500]
+        exception.function = code.co_name[:200]
+        exception.code = [
+            [number, text.rstrip("\n")]
+            for number in range(max(1, line - LINES_AROUND), line + LINES_AROUND + 1)
+            if (text := linecache.getline(code.co_filename, number))
+        ]
+    return exception

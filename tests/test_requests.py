@@ -1,0 +1,167 @@
+"""What the middleware records about requests and responses."""
+
+import asyncio
+
+import pytest
+from fastapi import APIRouter, BackgroundTasks, FastAPI, Response
+from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+
+from fastapi_radar import Radar
+
+from .conftest import API
+
+
+def test_records_a_request_and_its_response(app, client, last_request):
+    @app.post("/users/{user_id}")
+    def update(user_id: int, change: dict, response: Response):
+        response.headers["x-version"] = "7"
+        return {"id": user_id, **change}
+
+    client.post("/users/3?notify=yes", json={"name": "Zoë"}, headers={"x-trace-id": "t-1"})
+
+    request = last_request()
+    assert request["method"] == "POST"
+    assert request["path"] == "/users/3"
+    assert request["route"] == "/users/{user_id}"
+    assert request["query_params"] == {"notify": "yes"}
+    assert request["trace_id"] == "t-1"
+    assert "Zoë" in request["body"]
+    assert "Zoë" in request["response_body"]
+    assert request["response_headers"]["x-version"] == "7"
+    assert request["status_code"] == 200
+    assert request["duration_ms"] > 0
+    assert request["created_at"].endswith("Z")
+
+
+def test_routes_include_router_and_mount_prefixes(app, client, requests_seen):
+    router, sub_app = APIRouter(prefix="/items"), FastAPI()
+
+    @router.get("/{item_id}")
+    def item(org: str, item_id: str):
+        return item_id
+
+    @sub_app.get("/deep/{name}")
+    def deep(name: str):
+        return name
+
+    app.include_router(router, prefix="/orgs/{org}")
+    app.mount("/sub", sub_app)
+    for path in ("/orgs/7/items/3", "/sub/deep/x", "/nothing"):
+        client.get(path)
+
+    assert [request["route"] for request in requests_seen()] == [
+        None,
+        "/sub/deep/{name}",
+        "/orgs/{org}/items/{item_id}",
+    ]
+
+
+def test_unhandled_exception_is_recorded_and_still_raised(app, radar, client, last_request):
+    @app.get("/broken")
+    def broken():
+        user = None
+        return user.name
+
+    with pytest.raises(AttributeError):
+        TestClient(app).get("/broken")
+
+    request = last_request()
+    exception = request["exception"]
+    assert request["status_code"] == 500
+    assert exception["type"] == "AttributeError"
+    assert exception["function"] == "broken"
+    assert exception["source"].startswith("tests/test_requests.py:")
+    failing_line = int(exception["source"].rpartition(":")[2])
+    assert dict(exception["code"])[failing_line].strip() == "return user.name"
+    assert "site-packages" not in exception["traceback"]
+
+
+def test_streamed_response_reaches_the_client_and_is_recorded_whole(app, client, last_request):
+    async def numbers():
+        for number in range(3):
+            await asyncio.sleep(0.01)
+            yield f"{number} "
+
+    @app.get("/stream")
+    def stream():
+        return StreamingResponse(numbers(), media_type="text/plain")
+
+    assert client.get("/stream").text == "0 1 2 "
+    assert last_request()["response_body"] == "0 1 2 "
+    assert last_request()["duration_ms"] >= 30
+
+
+def test_work_done_after_the_response_belongs_to_the_request(app, db_engine, client, last_request):
+    def count_users():
+        with db_engine.connect() as connection:
+            connection.execute(text("SELECT count(*) FROM users"))
+
+    @app.post("/signup")
+    def signup(tasks: BackgroundTasks):
+        tasks.add_task(count_users)
+
+    client.post("/signup")
+
+    request = last_request()
+    assert [call["label"] for call in request["calls"]] == ["SELECT count(*) FROM users"]
+    assert request["calls"][0]["start_ms"] > request["duration_ms"]
+
+
+def test_exception_after_the_response_keeps_the_status_the_client_got(app, client, last_request):
+    def fail():
+        raise RuntimeError("too late")
+
+    @app.post("/signup")
+    def signup(tasks: BackgroundTasks):
+        tasks.add_task(fail)
+
+    client.post("/signup")
+
+    assert last_request()["status_code"] == 200
+    assert last_request()["exception"]["type"] == "RuntimeError"
+
+
+def test_bodies_are_cut_or_described_instead_of_stored_whole(app, storage_engine):
+    Radar(app, storage_engine=storage_engine, max_body_size=10).create_tables()
+    client = TestClient(app)
+
+    @app.get("/{kind}")
+    def answer(kind: str):
+        if kind == "image":
+            return Response(b"\x89PNG" * 5, media_type="image/png")
+        return Response("0123456789abc", media_type="text/plain")
+
+    client.get("/long")
+    client.get("/image")
+
+    image, long = (
+        client.get(f"{API}/requests/{item['request_id']}").json()["response_body"]
+        for item in client.get(f"{API}/requests").json()["items"]
+    )
+    assert long == "0123456789... [truncated 3 bytes]"
+    assert image == "[20 bytes of image/png]"
+
+
+def test_excluded_paths_and_the_dashboard_are_not_recorded(app, storage_engine):
+    Radar(app, storage_engine=storage_engine, exclude_paths=["/health"]).create_tables()
+
+    @app.get("/health")
+    def health():
+        return "ok"
+
+    client = TestClient(app)
+    for path in ("/health", "/__radar/", f"{API}/issues", "/favicon.ico"):
+        client.get(path)
+
+    assert client.get(f"{API}/requests").json()["items"] == []
+
+
+@pytest.mark.parametrize("proxy_strips_prefix", [True, False])
+def test_dashboard_is_not_recorded_behind_a_proxy(app, radar, proxy_strips_prefix):
+    client = TestClient(app, root_path="/shop")
+    prefix = "" if proxy_strips_prefix else "/shop"
+
+    assert client.get(f"{prefix}{API}/requests").json()["items"] == []
+    assert client.get(f"{prefix}{API}/requests").json()["items"] == []

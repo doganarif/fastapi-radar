@@ -1,53 +1,62 @@
-"""Radar's storage must cope with concurrent requests and never fail the app."""
+"""Radar's storage copes with load, old databases and failures without harming the app."""
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
-from fastapi import FastAPI, Response
-from fastapi.testclient import TestClient
-from sqlalchemy import text
+from fastapi import Response
+from sqlalchemy import create_engine, text
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from fastapi_radar import Radar
-from fastapi_radar.models import Base, Span, Trace
-from fastapi_radar.radar import create_duckdb_engine
+from fastapi_radar import Radar, storage
+from fastapi_radar.models import Base, CapturedCall, CapturedLog, CapturedRequest, utcnow
 
-DASHBOARD_READS = ("stats", "requests", "queries", "traces")
+from .conftest import API
 
 
-@pytest.fixture(params=["file", "memory"])
-def duckdb_storage(request, tmp_path):
-    database = tmp_path / "radar.duckdb" if request.param == "file" else ":memory:"
-    engine = create_duckdb_engine(f"duckdb:///{database}")
+@pytest.fixture(params=["duckdb file", "duckdb memory", "sqlite file"])
+def storage_engine(request, tmp_path):
+    if request.param == "sqlite file":
+        engine = create_engine(f"sqlite:///{tmp_path}/radar.db")
+    elif request.param == "duckdb file":
+        engine = storage.create_duckdb_engine(f"duckdb:///{tmp_path}/radar.duckdb")
+    else:
+        engine = storage.create_duckdb_engine("duckdb:///:memory:")
     yield engine
     engine.dispose()
 
 
-@pytest.fixture
-def radar(duckdb_storage):
-    app = FastAPI()
-    radar = Radar(app, storage_engine=duckdb_storage)
-    radar.create_tables()
+def captured(number, age=timedelta()):
+    created_at = utcnow() - age
+    request_id = f"request-{number}"
+    return [
+        CapturedRequest(
+            request_id=request_id,
+            method="GET",
+            url="http://localhost/",
+            path=f"/{number}",
+            duration_ms=1,
+            created_at=created_at,
+        ),
+        CapturedCall(
+            request_id=request_id,
+            kind="sql",
+            label="SELECT 1",
+            signature="x",
+            start_ms=0,
+            duration_ms=1,
+            created_at=created_at,
+        ),
+    ]
 
-    @app.get("/hello")
-    def hello():
-        return {"ok": True}
 
-    @app.get("/cookies")
-    def cookies(response: Response):
-        response.set_cookie("first", "1")
-        response.set_cookie("second", "2")
-        return {"ok": True}
-
-    return radar
-
-
-def test_sessions_do_not_share_a_transaction(duckdb_storage):
-    Base.metadata.create_all(duckdb_storage)
+def test_sessions_do_not_share_a_transaction(storage_engine):
+    Base.metadata.create_all(storage_engine)
     both_open = threading.Barrier(2, timeout=5)
 
     def open_transaction():
-        with duckdb_storage.begin() as connection:
+        with storage_engine.begin() as connection:
             both_open.wait()
             return connection.execute(text("select count(*) from radar_requests")).scalar()
 
@@ -57,80 +66,130 @@ def test_sessions_do_not_share_a_transaction(duckdb_storage):
     assert [result.result() for result in results] == [0, 0]
 
 
-def test_concurrent_app_and_dashboard_requests_all_succeed(radar):
-    paths = ["/hello", *(f"/__radar/api/{name}" for name in DASHBOARD_READS)] * 12
+def test_concurrent_app_and_dashboard_requests_all_succeed(app, client):
+    @app.get("/hello")
+    def hello():
+        return "hello"
 
-    with TestClient(radar.app) as client, ThreadPoolExecutor(12) as pool:
+    reads = ("overview", "requests", "calls", "issues")
+    paths = ["/hello", *(f"{API}/{name}" for name in reads)] * 12
+    with ThreadPoolExecutor(12) as pool:
         statuses = list(pool.map(lambda path: client.get(path).status_code, paths))
-        stored = client.get("/__radar/api/stats").json()["total_requests"]
 
     assert set(statuses) == {200}
-    assert stored == paths.count("/hello")
+    assert client.get(f"{API}/overview").json()["requests"] == paths.count("/hello")
 
 
-def test_replay_and_trace_detail_open_nested_sessions(radar):
-    client = TestClient(radar.app)
-    client.get("/hello")
-    request_id = client.get("/__radar/api/requests").json()[0]["request_id"]
-    trace_id = client.get("/__radar/api/traces").json()[0]["trace_id"]
+def test_storage_failure_does_not_fail_the_request(app, radar, client, caplog):
+    @app.get("/hello")
+    def hello():
+        return "hello"
 
-    assert client.post(f"/__radar/api/requests/{request_id}/replay").json()["status_code"] == 200
-    assert client.get(f"/__radar/api/traces/{trace_id}").status_code == 200
+    radar.drop_tables()
+    response = client.get("/hello?note=private-value")
 
-
-def test_requests_sharing_a_trace_id_extend_one_trace(radar):
-    client = TestClient(radar.app)
-
-    for _ in range(3):
-        assert client.get("/hello", headers={"x-trace-id": "shared"}).status_code == 200
-
-    with radar.get_session() as session:
-        assert session.query(Trace).one().span_count == 3
-        assert session.query(Span).filter(Span.trace_id == "shared").count() == 3
-
-
-def test_storage_failure_does_not_fail_the_request(radar, caplog):
-    Base.metadata.drop_all(radar.storage_engine)
-
-    response = TestClient(radar.app).get("/hello?note=private-value")
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert "Could not store a captured request" in caplog.text
+    assert response.json() == "hello"
+    assert "Could not store captured data" in caplog.text
     assert "private-value" not in "".join(
         record.getMessage() for record in caplog.records if record.name == "fastapi_radar"
     )
 
 
-def test_repeated_response_headers_survive(radar):
-    response = TestClient(radar.app).get("/cookies")
+def test_repeated_response_headers_survive(app, client):
+    @app.get("/cookies")
+    def cookies(response: Response):
+        response.set_cookie("first", "1")
+        response.set_cookie("second", "2")
 
-    assert len(response.headers.get_list("set-cookie")) == 2
+    assert len(client.get("/cookies").headers.get_list("set-cookie")) == 2
 
 
-def test_clear_removes_everything_captured(radar):
-    client = TestClient(radar.app)
-    client.get("/hello")
+def test_only_the_newest_requests_are_kept(storage_engine):
+    storage.create_tables(storage_engine)
+    store = storage.Storage(storage_engine, max_requests=10, retention_hours=24)
 
-    assert client.delete("/__radar/api/clear").status_code == 200
+    for number in range(storage.SAVES_BETWEEN_PRUNES):
+        store.save(captured(number))
+
+    with store.session() as session:
+        kept = {request.path for request in session.query(CapturedRequest)}
+        assert kept == {f"/{number}" for number in range(40, 50)}
+        assert session.query(CapturedCall).count() == 10
+
+
+def test_old_data_is_deleted(radar):
+    with radar.get_session() as session:
+        session.add_all([*captured("old", timedelta(hours=25)), *captured("new")])
+        session.add(CapturedLog(message="old", created_at=utcnow() - timedelta(hours=25)))
+        session.commit()
+
+    assert radar.storage.prune() == 1
+    assert radar.cleanup() == 0
+    assert radar.cleanup(older_than_hours=1) == 0
 
     with radar.get_session() as session:
-        for table in Base.metadata.sorted_tables:
-            assert session.query(table).count() == 0, table.name
+        assert [request.path for request in session.query(CapturedRequest)] == ["/new"]
+        assert session.query(CapturedCall).count() == 1
+        assert session.query(CapturedLog).count() == 0
 
 
-def test_nested_dashboard_pages_resolve_their_assets(radar):
-    page = TestClient(radar.app).get("/__radar/requests/some-id")
+def test_database_of_an_older_version_is_brought_up_to_date(app, radar, storage_engine, client):
+    radar.drop_tables()
+    with storage_engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE radar_exceptions (id INTEGER PRIMARY KEY, request_id VARCHAR,"
+                " exception_type VARCHAR, exception_value TEXT, traceback TEXT,"
+                " created_at TIMESTAMP)"
+            )
+        )
+        connection.execute(text("INSERT INTO radar_exceptions (id, request_id) VALUES (1, 'old')"))
+        if storage_engine.dialect.name == "duckdb":
+            connection.execute(text("CREATE SEQUENCE radar_exceptions_id_seq START 2"))
 
-    assert '<base href="/__radar/">' in page.text
+    radar.create_tables()
+    radar.create_tables()
+
+    @app.get("/broken")
+    def broken():
+        raise ValueError("new")
+
+    client.get("/broken")
+    with storage_engine.connect() as connection:
+        rows = connection.execute(text("SELECT id, function FROM radar_exceptions ORDER BY id"))
+        assert rows.all() == [(1, None), (2, "broken")]
 
 
-def test_unhandled_exception_is_counted_as_a_failure(radar):
-    @radar.app.get("/fail")
-    def fail():
-        raise RuntimeError("fail")
+def test_async_storage_engine_is_refused(app):
+    with pytest.raises(TypeError, match="synchronous engine"):
+        Radar(app, storage_engine=create_async_engine("sqlite+aiosqlite:///:memory:"))
 
-    client = TestClient(radar.app, raise_server_exceptions=False)
-    assert client.get("/fail").status_code == 500
 
-    assert client.get("/__radar/api/requests/counts").json()["failed"] == 1
+@pytest.mark.parametrize("given, file", [("data", "data/radar.duckdb"), ("my.duckdb", "my.duckdb")])
+def test_db_path_is_a_directory_or_a_file(app, tmp_path, given, file):
+    radar = Radar(app, db_path=str(tmp_path / given))
+    radar.create_tables()
+
+    assert (tmp_path / file).exists()
+    radar.storage_engine.dispose()
+
+
+def test_unusable_db_path_falls_back_to_the_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "file").touch()
+
+    with pytest.warns(UserWarning, match="Failed to create"):
+        assert storage.duckdb_file("file/inside") == tmp_path / "radar.duckdb"
+
+
+def test_storage_url_from_the_environment(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("RADAR_STORAGE_URL", f"sqlite:///{tmp_path}/radar.db")
+
+    assert Radar(app).storage_engine.dialect.name == "sqlite"
+
+
+def test_reload_worker_keeps_data_in_memory(app, monkeypatch):
+    monkeypatch.setenv("UVICORN_RELOAD", "true")
+
+    with pytest.warns(UserWarning, match="auto-reload"):
+        assert Radar(app).storage_engine.url.database.startswith(":memory:")

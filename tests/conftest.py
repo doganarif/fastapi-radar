@@ -1,178 +1,71 @@
-"""Shared test fixtures for FastAPI Radar tests."""
-
-import tempfile
-from contextlib import contextmanager
-from typing import Generator
-from unittest.mock import MagicMock
+"""Shared fixtures: an app that Radar watches, with DuckDB storage like most users have."""
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import create_engine, text
 from sqlalchemy.pool import StaticPool
 
 from fastapi_radar import Radar
-from fastapi_radar.models import Base
+from fastapi_radar.storage import create_duckdb_engine
+
+API = "/__radar/api"
 
 
-@pytest.fixture(scope="function")
-def temp_db():
-    """Create a temporary SQLite database for tests."""
-    temp_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    temp_file.close()
-    yield temp_file.name
-
-
-@pytest.fixture(scope="function")
-def test_engine():
-    """Create an in-memory SQLite engine for testing."""
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(bind=engine)
-    yield engine
-    Base.metadata.drop_all(bind=engine)
-    engine.dispose()
-
-
-@pytest.fixture(scope="function")
+@pytest.fixture
 def storage_engine():
-    """Create a separate in-memory storage engine for Radar data."""
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(bind=engine)
+    engine = create_duckdb_engine("duckdb:///:memory:")
     yield engine
-    Base.metadata.drop_all(bind=engine)
     engine.dispose()
 
 
-@pytest.fixture(scope="function")
-def test_session(test_engine) -> Generator[Session, None, None]:
-    """Create a test database session."""
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-    session = SessionLocal()
-    try:
-        yield session
-    finally:
-        session.close()
-
-
-@pytest.fixture(scope="function")
-def storage_session(storage_engine) -> Generator[Session, None, None]:
-    """Create a storage session for Radar data."""
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=storage_engine)
-    session = SessionLocal()
-    try:
-        yield session
-    finally:
-        session.close()
-
-
-@pytest.fixture(scope="function")
-def app():
-    """Create a test FastAPI application."""
-    return FastAPI(title="Test App")
-
-
-@pytest.fixture(scope="function")
-def radar_app(app, test_engine, storage_engine):
-    """Create a FastAPI app with Radar configured."""
-    radar = Radar(
-        app,
-        db_engine=test_engine,
-        storage_engine=storage_engine,
-        dashboard_path="/__radar",
-        max_requests=100,
-        retention_hours=24,
-        slow_query_threshold=100,
+@pytest.fixture
+def db_engine():
+    """The app's own database, with three users in it."""
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"))
+        connection.execute(text("INSERT INTO users (name) VALUES ('Ada'), ('Grace'), ('Zoë')"))
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def app():
+    return FastAPI()
+
+
+@pytest.fixture
+def radar(app, db_engine, storage_engine):
+    radar = Radar(app, db_engine=db_engine, storage_engine=storage_engine)
     radar.create_tables()
-    return app, radar
-
-
-@pytest.fixture(scope="function")
-def client(radar_app):
-    """Create a test client for the Radar-enabled app."""
-    app, radar = radar_app
-    return TestClient(app)
-
-
-@pytest.fixture(scope="function")
-def simple_app():
-    """Create a simple FastAPI app without Radar for isolated testing."""
-    return FastAPI(title="Simple Test App")
-
-
-@pytest.fixture(scope="function")
-def mock_session():
-    """Create a mock database session."""
-    session = MagicMock(spec=Session)
-    session.add = MagicMock()
-    session.commit = MagicMock()
-    session.query = MagicMock()
-    session.close = MagicMock()
-    return session
-
-
-@pytest.fixture(scope="function")
-def mock_get_session(storage_session):
-    """Create a mock get_session context manager."""
-
-    @contextmanager
-    def get_session():
-        try:
-            yield storage_session
-        finally:
-            pass
-
-    return get_session
+    return radar
 
 
 @pytest.fixture
-def sample_request_data():
-    """Sample request data for testing."""
-    return {
-        "request_id": "test-request-123",
-        "method": "GET",
-        "url": "http://testserver/api/users",
-        "path": "/api/users",
-        "query_params": {"page": "1", "limit": "10"},
-        "headers": {
-            "user-agent": "test-client",
-            "content-type": "application/json",
-        },
-        "body": '{"test": "data"}',
-        "status_code": 200,
-        "duration_ms": 45.67,
-        "client_ip": "127.0.0.1",
-    }
+def client(radar):
+    return TestClient(radar.app, raise_server_exceptions=False)
 
 
 @pytest.fixture
-def sample_query_data():
-    """Sample query data for testing."""
-    return {
-        "request_id": "test-request-123",
-        "sql": "SELECT * FROM users WHERE id = ?",
-        "parameters": ["1"],
-        "duration_ms": 12.34,
-        "rows_affected": 1,
-        "connection_name": "sqlite",
-    }
+def requests_seen(client):
+    """List the captured requests, optionally filtered."""
+
+    def list_requests(filter: str = "", **params):
+        response = client.get(f"{API}/requests", params={"filter": filter, **params})
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    return list_requests
 
 
 @pytest.fixture
-def sample_exception_data():
-    """Sample exception data for testing."""
-    return {
-        "request_id": "test-request-123",
-        "exception_type": "ValueError",
-        "exception_value": "Invalid input",
-        "traceback": "Traceback (most recent call last)...",
-    }
+def last_request(client, requests_seen):
+    """Everything captured about the newest request."""
+
+    def get_last_request():
+        return client.get(f"{API}/requests/{requests_seen()[0]['request_id']}").json()
+
+    return get_last_request

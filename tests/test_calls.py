@@ -1,0 +1,161 @@
+"""SQL queries, with the request and the line of code they belong to."""
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import bindparam, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from fastapi_radar import Radar
+from fastapi_radar.capture import QueryCapture
+from fastapi_radar.recording import MAX_CALLS
+from fastapi_radar.utils import signature
+
+from .conftest import API
+
+
+def test_query_is_recorded_with_its_parameters_and_source(app, db_engine, client, last_request):
+    @app.get("/users/{user_id}")
+    def user(user_id: int):
+        with db_engine.connect() as connection:
+            query = text("SELECT name FROM users WHERE id = :id")
+            return connection.execute(query, {"id": user_id}).scalar()
+
+    assert client.get("/users/1").json() == "Ada"
+
+    (call,) = last_request()["calls"]
+    assert call["kind"] == "sql"
+    assert call["label"].startswith("SELECT name FROM users")
+    assert call["source"].startswith("tests/test_calls.py:")
+    assert call["detail"]["parameters"] == ["1"]
+    assert call["duration_ms"] >= 0
+    assert call["error"] is None
+
+
+def test_parameters_can_be_left_out(app, db_engine, storage_engine):
+    private = "".join(["hun", "ter2"])  # so that the captured code does not contain it
+    Radar(
+        app, db_engine=db_engine, storage_engine=storage_engine, capture_sql_bindings=False
+    ).create_tables()
+
+    @app.get("/broken")
+    def broken():
+        with db_engine.connect() as connection:
+            connection.execute(text("SELECT :secret FROM missing"), {"secret": private})
+
+    client = TestClient(app, raise_server_exceptions=False)
+    client.get("/broken")
+
+    request_id = client.get(f"{API}/requests").json()["items"][0]["request_id"]
+    details = client.get(f"{API}/requests/{request_id}")
+    assert details.json()["exception"]["type"] == "OperationalError"
+    assert private not in details.text
+
+
+def test_failed_query_is_recorded(app, db_engine, client, last_request):
+    @app.get("/broken")
+    def broken():
+        with db_engine.connect() as connection, pytest.raises(OperationalError):
+            connection.execute(text("SELECT * FROM missing"))
+
+    client.get("/broken")
+
+    (call,) = last_request()["calls"]
+    assert call["error"] == "OperationalError"
+
+
+def test_executemany_is_one_call(app, db_engine, client, last_request):
+    @app.post("/import")
+    def import_users():
+        with db_engine.begin() as connection:
+            connection.execute(
+                text("INSERT INTO users (name) VALUES (:name)"), [{"name": "a"}, {"name": "b"}]
+            )
+
+    client.post("/import")
+
+    (call,) = last_request()["calls"]
+    assert call["detail"]["parameter_sets"] == 2
+    assert call["detail"]["rows"] == 2
+
+
+def test_async_queries_know_the_line_that_awaited_them(app, client, last_request, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/app.db")
+    QueryCapture().register(engine)
+
+    async def run_query():
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+
+    @app.get("/async")
+    async def endpoint():
+        await run_query()
+
+    client.get("/async")
+
+    (call,) = last_request()["calls"]
+    line = int(call["source"].rpartition(":")[2])
+    assert call["source"].startswith("tests/test_calls.py:")
+    assert run_query.__code__.co_firstlineno < line <= run_query.__code__.co_firstlineno + 2
+
+
+def test_queries_outside_of_requests_are_ignored(db_engine, radar, client):
+    with db_engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+
+    assert client.get(f"{API}/calls").json() == []
+
+
+def test_radars_own_queries_are_ignored_on_a_shared_engine(app, db_engine):
+    Radar(app, db_engine=db_engine, storage_engine=db_engine).create_tables()
+
+    @app.get("/hello")
+    def hello():
+        return "hello"
+
+    client = TestClient(app)
+    client.get("/hello")
+
+    assert client.get(f"{API}/requests").json()["items"][0]["calls"] == 0
+
+
+def test_a_request_cannot_record_endless_calls(app, db_engine, client, last_request):
+    @app.get("/many")
+    def many():
+        with db_engine.connect() as connection:
+            for _ in range(MAX_CALLS + 5):
+                connection.execute(text("SELECT 1"))
+
+    client.get("/many")
+
+    assert len(last_request()["calls"]) == MAX_CALLS
+
+
+def test_signature_ignores_values_but_not_structure():
+    def sql(query):
+        return signature("sql", query)
+
+    assert sql("SELECT * FROM t WHERE id = 1") == sql("SELECT *\n  FROM t WHERE id = 27")
+    assert sql("SELECT * FROM t WHERE a = 'it''s'") == sql("SELECT * FROM t WHERE a = %(a_1)s")
+    assert sql("SELECT * FROM t WHERE id IN (?, ?)") == sql("SELECT * FROM t WHERE id IN (?, ?, ?)")
+    assert sql("INSERT INTO t VALUES (?, ?)") == sql("INSERT INTO t VALUES ($1, $2), ($3, $4)")
+    assert sql("SELECT * FROM t WHERE id = 1") != sql("SELECT * FROM u WHERE id = 1")
+    assert signature("http", "GET api/users/12") == signature("http", "GET api/users/13")
+    assert signature("http", "GET api/users/12") != signature("http", "GET api/users/me")
+
+
+def test_expanding_parameters_share_a_signature(app, db_engine, client):
+    query = text("SELECT * FROM users WHERE id IN :ids").bindparams(
+        bindparam("ids", expanding=True)
+    )
+
+    @app.get("/users")
+    def users(count: int):
+        with db_engine.connect() as connection:
+            connection.execute(query, {"ids": list(range(count))})
+
+    client.get("/users?count=2")
+    client.get("/users?count=9")
+
+    (group,) = client.get(f"{API}/calls").json()
+    assert group["count"] == 2

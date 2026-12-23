@@ -3,23 +3,17 @@
 import logging
 import traceback
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Callable
 
-from .middleware import request_context
 from .models import CapturedLog
-from .utils import redact_sensitive_data
+from .recording import MAX_LOGS, active_recording, current_recording, in_radar
+from .utils import redact_text
 
 
 class RadarLoggingHandler(logging.Handler):
     """A logging handler that persists log records to the FastAPI Radar database.
 
     Usage::
-
-        radar = Radar(app)
-        handler = RadarLoggingHandler(get_session=radar.get_session)
-        logging.getLogger().addHandler(handler)
-
-    Or use the convenience method::
 
         radar = Radar(app)
         radar.attach_logger()            # root logger, all levels
@@ -31,29 +25,34 @@ class RadarLoggingHandler(logging.Handler):
         self._get_session = get_session
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.name == "fastapi_radar":  # Radar reporting that its storage failed
+        # Radar's own work, and Radar reporting that its storage failed.
+        if in_radar.get() or record.name == "fastapi_radar":
             return
         try:
-            message = redact_sensitive_data(self.format(record))
-
-            exc_text: Optional[str] = None
-            if record.exc_info:
-                exc_text = "".join(traceback.format_exception(*record.exc_info))
-
-            log_entry = CapturedLog(
-                logger_name=record.name,
-                level=record.levelname,
-                message=message,
-                pathname=record.pathname,
-                lineno=record.lineno,
-                func_name=record.funcName,
-                thread_name=record.threadName,
-                exc_info=exc_text,
-                request_id=request_context.get(),
-                created_at=datetime.fromtimestamp(record.created, tz=timezone.utc),
-            )
-            with self._get_session() as session:
-                session.add(log_entry)
-                session.commit()
+            log = self._describe(record)
+            recording = active_recording()
+            if recording is None:
+                with self._get_session() as session:
+                    session.add(log)
+                    session.commit()
+            elif len(recording.logs) < MAX_LOGS:  # stored together with the request
+                recording.logs.append(log)
         except Exception:
             self.handleError(record)
+
+    def _describe(self, record: logging.LogRecord) -> CapturedLog:
+        exc_info = record.exc_info and "".join(traceback.format_exception(*record.exc_info))
+        message = self.format(record) if self.formatter else record.getMessage()
+        recording = current_recording.get()
+        return CapturedLog(
+            logger_name=record.name[:200],
+            level=record.levelname,
+            message=redact_text(message),
+            pathname=record.pathname[:500],
+            lineno=record.lineno,
+            func_name=record.funcName,
+            thread_name=record.threadName,
+            exc_info=redact_text(exc_info) if exc_info else None,
+            request_id=recording.request_id if recording else None,
+            created_at=datetime.fromtimestamp(record.created, tz=timezone.utc),
+        )
