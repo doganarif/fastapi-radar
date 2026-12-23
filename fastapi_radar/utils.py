@@ -101,7 +101,8 @@ def redact_text(text: str, is_cut: bool = False) -> str:
 
 def redact_markup(text: str, is_cut: bool = False) -> str:
     """Remove secrets from HTML or XML, where quotes and brackets may be written as &#x27;."""
-    text = redact_text(text, is_cut)
+    # A response that broke off lacks its end tags too.
+    text = redact_text(text, is_cut=True)
     # Only after that: an unescaped quote or bracket looks like the end of a value.
     plain = html.unescape(text)
     redacted = redact_text(plain, is_cut)

@@ -186,6 +186,8 @@ def test_values_are_removed_by_name():
         f"<body>&lt;password&gt;{SECRET}&lt;/password&gt;</body>",
         f'<user password="a&quot;{SECRET}" />',
         f'<user password=", {SECRET}" />',
+        f"<user><password>{SECRET}",
+        f"<user><wsse:Password><![CDATA[{SECRET}",
         f"<password>a&lt;/password&gt;{SECRET}</password>",
     ],
 )
@@ -223,7 +225,7 @@ def test_long_parameters_are_cut_before_secrets_are_looked_for():
 
 
 def test_ordinary_markup_is_left_alone():
-    text = "<p>1 &lt; 2 &amp;&amp; &quot;yes&quot;</p>"
+    text = "<p>1 &lt; 2 &amp;&amp; &quot;yes&quot;</p><p>Bearer &lt;token&gt;</p><p>1</p>"
 
     assert redact_markup(text) == text
 
