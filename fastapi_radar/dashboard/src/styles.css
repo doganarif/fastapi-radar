@@ -1094,6 +1094,10 @@ dialog .code {
   .split.open .pane:not(.detail) {
     display: none;
   }
+  /* Nothing is open while the list shows. */
+  .split:not(.open) [aria-current] {
+    background: none;
+  }
   .pane + .pane {
     border: 0;
   }
