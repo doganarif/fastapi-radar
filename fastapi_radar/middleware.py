@@ -196,7 +196,8 @@ class RadarMiddleware(BaseHTTPMiddleware):
             if trace_ctx and self.tracing_manager:
                 self.tracing_manager.save_trace_context(trace_ctx)
         except SQLAlchemyError as error:
-            logger.warning("Could not store request %s: %s", captured_request.request_id, error)
+            # The error text carries the SQL parameters, i.e. the captured body and headers.
+            logger.warning("Could not store a captured request: %s", type(error).__name__)
 
     def _should_skip(self, request: Request) -> bool:
         path = request.url.path

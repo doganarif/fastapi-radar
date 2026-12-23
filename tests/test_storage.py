@@ -92,11 +92,14 @@ def test_requests_sharing_a_trace_id_extend_one_trace(radar):
 def test_storage_failure_does_not_fail_the_request(radar, caplog):
     Base.metadata.drop_all(radar.storage_engine)
 
-    response = TestClient(radar.app).get("/hello")
+    response = TestClient(radar.app).get("/hello?note=private-value")
 
     assert response.status_code == 200
     assert response.json() == {"ok": True}
-    assert "Could not store request" in caplog.text
+    assert "Could not store a captured request" in caplog.text
+    assert "private-value" not in "".join(
+        record.getMessage() for record in caplog.records if record.name == "fastapi_radar"
+    )
 
 
 def test_repeated_response_headers_survive(radar):
