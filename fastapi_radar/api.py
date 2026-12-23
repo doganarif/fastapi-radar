@@ -20,6 +20,7 @@ from .models import (
     CapturedRequest,
     Span,
     Trace,
+    delete_captured_data,
 )
 from .timeseries import build_timeseries
 from .tracing import TracingManager
@@ -378,7 +379,8 @@ def create_api_router(
 
         # Add body
         if request.body:
-            parts.append(f"-d {shlex.quote(request.body)}")
+            # --data-raw: -d would read a file when the body starts with @
+            parts.append(f"--data-raw {shlex.quote(request.body)}")
 
         # Add URL (use full URL if available, otherwise construct from path)
         url = request.url if request.url else request.path
@@ -416,10 +418,13 @@ def create_api_router(
         headers.pop("transfer-encoding", None)
 
         request_body = body if body is not None else request.body
+        caller = http_request.client
         transport = httpx.ASGITransport(
             app=http_request.app,
             root_path=http_request.scope.get("root_path", ""),
             raise_app_exceptions=False,
+            # The default is 127.0.0.1, which apps may trust.
+            client=(caller.host, caller.port) if caller else ("0.0.0.0", 0),  # nosec B104
         )
 
         try:
@@ -600,24 +605,12 @@ def create_api_router(
         return {"status": "ok"}
 
     @router.delete("/clear")
-    def clear_data(
-        older_than_hours: Optional[int] = None, session: Session = Depends(get_db)
-    ):
+    def clear_data(older_than_hours: Optional[int] = None, session: Session = Depends(get_db)):
+        cutoff = None
         if older_than_hours:
             cutoff = datetime.now(timezone.utc) - timedelta(hours=older_than_hours)
-            session.query(CapturedRequest).filter(CapturedRequest.created_at < cutoff).delete()
-            session.query(CapturedException).filter(CapturedException.created_at < cutoff).delete()
-            session.query(CapturedQuery).filter(CapturedQuery.created_at < cutoff).delete()
-            session.query(CapturedLog).filter(CapturedLog.created_at < cutoff).delete()
-            session.query(Trace).filter(Trace.created_at < cutoff).delete()
-        else:
-            session.query(CapturedRequest).delete()
-            session.query(CapturedException).delete()
-            session.query(CapturedQuery).delete()
-            session.query(CapturedLog).delete()
-            session.query(Trace).delete()
 
-        session.commit()
+        delete_captured_data(session, before=cutoff)
         return {"message": "Data cleared successfully"}
 
     # Tracing-related API endpoints

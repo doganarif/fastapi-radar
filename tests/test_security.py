@@ -4,7 +4,7 @@ import shlex
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 import fastapi_radar
@@ -20,8 +20,8 @@ def client(storage_engine):
     radar.create_tables()
 
     @app.get("/echo")
-    async def echo(value: str = ""):
-        return {"served_by": "app", "value": value}
+    async def echo(request: Request, value: str = ""):
+        return {"served_by": "app", "value": value, "client": request.client.host}
 
     @app.get("/broken")
     async def broken():
@@ -73,6 +73,23 @@ def test_replay_reports_an_endpoint_that_raises(client):
 
     assert replay.status_code == 200
     assert replay.json()["status_code"] == 500
+
+
+def test_replay_keeps_the_callers_address(client):
+    client.get("/echo")
+
+    replay = client.post(f"/__radar/api/requests/{captured_request_id(client)}/replay")
+
+    assert '"client":"testclient"' in replay.json()["body"]
+
+
+def test_curl_export_never_reads_a_file(client):
+    client.request("GET", "/echo", content="@/etc/passwd")
+
+    curl = client.get(f"/__radar/api/requests/{captured_request_id(client)}/curl").json()["curl"]
+
+    arguments = shlex.split(curl)
+    assert arguments[arguments.index("@/etc/passwd") - 1] == "--data-raw"
 
 
 def test_curl_export_quotes_client_input(client):
