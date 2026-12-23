@@ -16,7 +16,7 @@
 
 ## See it in Action
 
-![FastAPI Radar Dashboard Demo](./assets/demo.gif)
+![FastAPI Radar Dashboard Demo](https://raw.githubusercontent.com/doganarif/fastapi-radar/main/assets/demo.gif)
 
 ## Installation
 
@@ -311,7 +311,7 @@ Please report security issues privately through [GitHub Security Advisories](htt
 
 ## Contributing
 
-We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details.
+We welcome contributions! Please see our [Contributing Guide](https://github.com/doganarif/fastapi-radar/blob/main/CONTRIBUTING.md) for details.
 
 ### Development Setup
 
@@ -352,7 +352,7 @@ python example_nosql_app.py
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License - see the [LICENSE](https://github.com/doganarif/fastapi-radar/blob/main/LICENSE) file for details.
 
 ## Acknowledgments
 
