@@ -42,7 +42,7 @@ if __name__ == "__main__":
     print("\nToken: my-secret-token-123")
     print("\nAccess dashboard:")
     print('  curl -H "Authorization: Bearer my-secret-token-123" \\')
-    print("       http://localhost:8000/__radar/api/stats")
+    print("       http://localhost:8000/__radar/api/overview")
     print("=" * 60 + "\n")
 
     uvicorn.run(app, host="0.0.0.0", port=8000)

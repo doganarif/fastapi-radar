@@ -54,7 +54,7 @@ def _named_condition(name: str, value: str) -> ColumnElement[bool]:
         return CapturedRequest.duration_ms > _milliseconds(value.lower())
     if name == "has":
         return _contains(value.lower())
-    raise InvalidFilter(f"There is no filter '{name}:'. {FILTER_HELP}")
+    raise InvalidFilter(f"There is no filter '{name}:'.")
 
 
 def _path_contains(text: str) -> ColumnElement[bool]:
@@ -84,7 +84,7 @@ def _contains(value: str) -> ColumnElement[bool]:
         return _has(CapturedCall, CapturedCall.kind == value)
     if value == "repeat":
         return CapturedRequest.request_id.in_(repeated_calls(CapturedCall.request_id))
-    raise InvalidFilter(f"There is no filter 'has:{value}'. {FILTER_HELP}")
+    raise InvalidFilter(f"There is no filter 'has:{value}'.")
 
 
 def _has(model: Any, *conditions: ColumnElement[bool]) -> ColumnElement[bool]:

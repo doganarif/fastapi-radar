@@ -2,13 +2,11 @@
 
 # FastAPI Radar
 
-[![Python Version](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python Version](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PyPI](https://img.shields.io/pypi/v/fastapi-radar)](https://pypi.org/project/fastapi-radar/)
 
-**A debugging dashboard for FastAPI applications providing real-time request, database query, and exception monitoring.**
-
-**Just one line to add powerful monitoring to your FastAPI app!**
+**See what happened in every request of your FastAPI app: the exception, the queries, the calls to other services and models, and the logs. Your coding agent can see it too.**
 
 ### Featured In
 
@@ -40,8 +38,6 @@ pipenv install fastapi-radar
 
 ## Quick Start
 
-### With SQL Database (Full Monitoring)
-
 ```python
 from fastapi import FastAPI
 from fastapi_radar import Radar
@@ -50,8 +46,7 @@ from sqlalchemy import create_engine
 app = FastAPI()
 engine = create_engine("sqlite:///./app.db")
 
-# Full monitoring with SQL query tracking
-radar = Radar(app, db_engine=engine)
+radar = Radar(app, db_engine=engine)  # leave out db_engine if you do not use SQLAlchemy
 radar.create_tables()
 
 # Your routes work unchanged
@@ -60,58 +55,78 @@ async def get_users():
     return {"users": []}
 ```
 
-### Without SQL Database (HTTP & Exception Monitoring)
+Open **http://localhost:8000/__radar/** and use your app.
 
-```python
-from fastapi import FastAPI
-from fastapi_radar import Radar
+## What You See
 
-app = FastAPI()
+- **Requests** arrive live. A colored strip shows where the time of each one went: SQL, HTTP, a model, or your own code. Select one to see its exception with the failing line, its calls, logs, background tasks, headers and bodies.
+- **Issues** groups what needs your attention: exceptions, slow queries, and queries that one request runs again and again (N+1).
+- **Endpoints** compares your routes by traffic, errors and response times.
+- **Calls** lists SQL queries, outgoing HTTP calls (httpx, requests, aiohttp) and model calls (OpenAI, Anthropic, Gemini and compatible APIs) with the line of your code they come from. Model calls include token counts.
+- **Logs** and **Tasks** show what your app logs and runs in the background, linked to the request.
 
-# Monitor HTTP requests and exceptions only
-# Perfect for NoSQL databases, external APIs, or database-less apps
-radar = Radar(app)  # No db_engine parameter needed!
-radar.create_tables()
+You can replay a request or copy it as cURL. The dashboard is available in English and Chinese, light and dark.
 
-@app.get("/api/data")
-async def get_data():
-    # Your MongoDB, Redis, or external API calls here
-    return {"data": []}
+### Filtering Requests
+
+Type part of a path, or combine:
+
+| Filter | Finds requests that |
+| --- | --- |
+| `status:500`, `status:4xx` | answered with this status |
+| `method:POST` | used this method |
+| `route:/orders/{id}` | matched this route |
+| `slower:200ms` | took longer |
+| `has:error`, `has:repeat` | failed, or repeated the same call |
+| `has:sql`, `has:http`, `has:llm` | made such a call |
+| `-/health` | do not match, works with every filter |
+
+## Working With a Coding Agent
+
+**Copy for agent** puts a request with everything needed to fix it on your clipboard, ready to paste into any chat.
+
+Radar is also an [MCP](https://modelcontextprotocol.io/) server, so agents can look things up by themselves. Choose **Connect agent** in the dashboard for the exact command, or run:
+
+```bash
+claude mcp add --transport http radar http://localhost:8000/__radar/mcp
+codex mcp add radar --url http://localhost:8000/__radar/mcp
 ```
 
-Access your dashboard at: **http://localhost:8000/__radar/**
+Then ask, for example: *"Look at the latest issue in Radar and fix it."*
 
-## Features
+The tools are read-only: `list_issues`, `list_requests`, `get_request`, `list_endpoints`, `list_calls` and `search_logs`. Your `auth_dependency` protects them like the rest of the dashboard, and `enable_mcp=False` turns them off.
 
-- **Zero Configuration** - Works with any FastAPI app (SQL database optional)
-- **Request Monitoring** - Complete HTTP request/response capture with timing
-- **Database Monitoring** - SQL query logging with execution times (when using SQLAlchemy)
-- **Exception Tracking** - Automatic exception capture with stack traces
-- **Real-time Updates** - Live dashboard updates as requests happen
-- **Flexible Integration** - Use with SQL, NoSQL, or no database at all
+Captured requests contain text from whoever called your app. Radar marks it as untrusted for the agent, but review what an agent does with traffic from strangers.
 
 ## Configuration
 
 ```python
 radar = Radar(
     app,
-    db_engine=engine,            # Optional: SQLAlchemy engine for SQL query monitoring
-    storage_engine=None,         # Optional: custom SQLAlchemy engine for Radar's own storage
-    dashboard_path="/__radar",   # Custom dashboard path (default: "/__radar")
-    max_requests=1000,           # Max requests to store (default: 1000)
-    retention_hours=24,          # Data retention period (default: 24)
-    slow_query_threshold=100,    # Mark queries slower than this as slow (ms)
-    capture_sql_bindings=True,   # Capture SQL query parameters
-    exclude_paths=["/health"],   # Paths to exclude from monitoring
-    theme="auto",                # Dashboard theme: "light", "dark", or "auto"
-    db_path="/path/to/db",       # Custom path for radar.duckdb file (default: current directory)
-    auth_dependency=None,        # Optional: Authentication dependency for dashboard and API access
+    db_engine=engine,            # SQLAlchemy engine to watch, sync or async
+    storage_engine=None,         # Engine for Radar's own storage (default: a DuckDB file)
+    db_path=None,                # Where to put the DuckDB file (default: current directory)
+    dashboard_path="/__radar",
+    max_requests=1000,           # Older requests are deleted
+    retention_hours=24,          # So is everything older than this
+    slow_query_threshold=100,    # Milliseconds after which a query is slow
+    capture_sql_bindings=True,   # Store the parameters of queries
+    max_body_size=10000,         # Bytes stored of each body
+    exclude_paths=["/health"],   # Paths that are not recorded
+    auth_dependency=None,        # Dependency that protects the dashboard, API and MCP server
+    enable_mcp=True,             # Serve the MCP endpoint for coding agents
+    enable_tracing=True,         # Record outgoing HTTP and model calls
+    service_name="fastapi-app",  # Name of your app, shown to agents
+    theme="auto",                # "light", "dark" or "auto"
+    include_in_schema=True,      # List Radar's routes in your OpenAPI schema
 )
 ```
 
 ## Securing the Dashboard
 
-By default, FastAPI Radar is accessible without authentication, and anyone who can open the dashboard can read captured requests and replay them. Set `auth_dependency` before exposing it beyond your own machine:
+By default, FastAPI Radar is accessible without authentication, and anyone who can open the dashboard can read captured requests and replay them. Set `auth_dependency` before exposing it beyond your own machine.
+
+Passwords, tokens, cookies and other values with a telling name are removed before anything is stored. That is a safety net, not a guarantee: a secret in an unusual place can still end up in the storage. Replayed requests are sent without credentials.
 
 ### HTTP Basic Authentication
 
@@ -240,20 +255,7 @@ The `storage_engine` parameter takes precedence over `RADAR_STORAGE_URL`, which 
 
 ### Development Mode with Auto-Reload
 
-When running your FastAPI application with `fastapi dev` (which uses auto-reload), FastAPI Radar automatically switches to an in-memory database to avoid file locking issues. This means:
-
-- **No file locking errors** - The dashboard will work seamlessly in development
-- **Data doesn't persist between reloads** - Each reload starts with a fresh database
-- **Production behavior unchanged** - When using `fastapi run` or deploying, the normal file-based database is used
-
-```python
-# With fastapi dev (auto-reload enabled):
-# Automatically uses in-memory database - no configuration needed!
-radar = Radar(app)
-radar.create_tables()  # Safe to call - handles multiple processes gracefully
-```
-
-This behavior only applies when using the development server with auto-reload (`fastapi dev`). In production or when using `fastapi run`, the standard file-based DuckDB storage is used.
+DuckDB files can be opened by one process only, and `fastapi dev` or `uvicorn --reload` start several. Radar then keeps its data in memory, so it is gone after a reload. Use `storage_engine` with SQLite or another database to keep it, and also when you run several workers, which otherwise each keep their own.
 
 ## Capturing Logs
 
@@ -292,16 +294,14 @@ radar.attach_logger(logger=app_logger, level=logging.WARNING)
 
 `attach_logger()` returns the `logging.Handler` instance in case you need to remove it later. The `level` parameter filters which records are stored (default: `logging.DEBUG`).
 
-## What Gets Captured?
+## Tracking Background Tasks
 
-- ✅ HTTP requests and responses
-- ✅ Response times and performance metrics
-- ✅ SQL queries with execution times
-- ✅ Query parameters and bindings
-- ✅ Slow query detection
-- ✅ Exceptions with stack traces
-- ✅ Request/response bodies and headers
-- ✅ Python log records (via `attach_logger()`)
+```python
+from fastapi_radar import track_background_task
+
+@track_background_task(radar.get_session)
+def send_receipt(order_id: int): ...
+```
 
 ## Reporting a Vulnerability
 
@@ -355,7 +355,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Acknowledgments
 
 - Built with [FastAPI](https://fastapi.tiangolo.com/)
-- Dashboard powered by [React](https://react.dev/) and [shadcn/ui](https://ui.shadcn.com/)
+- Dashboard powered by [React](https://react.dev/)
 
 <!-- arif-signature:start -->
 

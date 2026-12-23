@@ -39,7 +39,7 @@ if __name__ == "__main__":
     print("\nAPI Key: radar-secret-key")
     print("\nAccess dashboard:")
     print('  curl -H "X-API-Key: radar-secret-key" \\')
-    print("       http://localhost:8000/__radar/api/stats")
+    print("       http://localhost:8000/__radar/api/overview")
     print("=" * 60 + "\n")
 
     uvicorn.run(app, host="0.0.0.0", port=8000)

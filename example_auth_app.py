@@ -68,7 +68,7 @@ if __name__ == "__main__":
     print("  Dashboard:     http://localhost:8000/__radar (protected)")
     print("\nTry accessing the dashboard:")
     print("  Browser: http://localhost:8000/__radar")
-    print("  CLI:     curl -u admin:secret http://localhost:8000/__radar/api/stats")
+    print("  CLI:     curl -u admin:secret http://localhost:8000/__radar/api/overview")
     print("=" * 60 + "\n")
 
     uvicorn.run(app, host="0.0.0.0", port=8000)
