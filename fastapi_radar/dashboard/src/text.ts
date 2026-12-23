@@ -187,7 +187,8 @@ const en = {
   connectTitle: "Connect your coding agent",
   connectText:
     "Your agent can then look up issues, requests, queries and logs by itself. It can only read, not change or replay anything.",
-  connectAuth: "This dashboard is protected. Replace the token with one that your login accepts.",
+  connectAuth:
+    "This dashboard is protected, so send the header that your login expects. For a username and password that is Authorization: Basic, followed by user:password in Base64.",
   agent: "Agent",
   otherAgent: "Other",
   connectThen: "Then ask, for example:",
@@ -365,7 +366,7 @@ const zh: Text = {
   connectAgent: "连接智能体",
   connectTitle: "连接你的编程智能体",
   connectText: "连接后，智能体可以自行查看问题、请求、查询和日志。它只能读取，不能修改或重新发送。",
-  connectAuth: "此面板受保护。请把令牌替换为你的登录方式接受的令牌。",
+  connectAuth: "此面板受保护，请发送你的登录方式所需的标头。使用用户名和密码时为 Authorization: Basic，后接 Base64 编码的 user:password。",
   agent: "智能体",
   otherAgent: "其他",
   connectThen: "然后可以这样提问：",

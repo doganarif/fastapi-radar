@@ -18,7 +18,7 @@ export function Logs({ place, live }: { place: Place; live: boolean }) {
   const [draft, setDraft] = useTyped(search, (text) =>
     address("logs", undefined, { level, search: text }),
   );
-  const { items, error, seenId, hasMore, loadOlder, reload } = useFeed<Log>(
+  const { items, error, seenId, hasMore, loadOlder, reload, onPointerMove } = useFeed<Log>(
     "logs",
     useMemo(() => ({ level, search }), [level, search]),
     live,
@@ -64,7 +64,7 @@ export function Logs({ place, live }: { place: Place; live: boolean }) {
         )
       ) : (
         <div className="scroll">
-          <ol className="records">
+          <ol className="records" onPointerMove={onPointerMove}>
             {byTime(items).map((log) => (
               <li key={log.id} className={log.id > seenId ? "new" : undefined}>
                 <time dateTime={log.created_at}>{formatTime(log.created_at, true)}</time>

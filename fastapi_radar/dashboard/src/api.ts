@@ -233,7 +233,11 @@ export interface Feed<Item> {
   seenId: number;
   loadOlder: () => void;
   reload: () => void;
+  /** Call it when the pointer moves over the list. */
+  onPointerMove: () => void;
 }
+
+const AIMING_MS = 800;
 
 /** A list, newest first, that new items join while `live`. */
 export function useFeed<Item extends { id: number }>(
@@ -251,6 +255,7 @@ export function useFeed<Item extends { id: number }>(
   }>({ hasMore: false, seenId: 0 });
   const wanted = useRef(url);
   wanted.current = url;
+  const pointerMoved = useRef(0);
 
   const load = useCallback(
     (extra: string, apply: (page: Page<Item>) => void) => {
@@ -279,6 +284,8 @@ export function useFeed<Item extends { id: number }>(
   useInterval(
     () => {
       if (!state.items) return reload();
+      // New items would move the one that someone is about to click.
+      if (Date.now() - pointerMoved.current < AIMING_MS) return;
       load(`&after_id=${newest}`, (page) => {
         // The data was cleared, the app restarted, or too much happened to catch up on.
         if (page.newest_id < newest || page.has_more) return reload();
@@ -312,5 +319,9 @@ export function useFeed<Item extends { id: number }>(
     );
   };
 
-  return { ...state, loadOlder, reload };
+  const onPointerMove = useCallback(() => {
+    pointerMoved.current = Date.now();
+  }, []);
+
+  return { ...state, loadOlder, reload, onPointerMove };
 }

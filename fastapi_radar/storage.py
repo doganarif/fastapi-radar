@@ -111,7 +111,7 @@ def _insert_into_duckdb(session: Session, rows: List[Any]) -> None:
         text_of_rows = text_of_rows.encode("utf-8", errors="replace").decode()
         shape = json.dumps([dict.fromkeys(names, "VARCHAR")])
         session.connection().exec_driver_sql(
-            f"INSERT INTO {table} (id, {', '.join(names)}) "  # nosec B608: no outside input
+            f"INSERT INTO {table} (id, {', '.join(names)}) "  # nosec B608
             f"SELECT nextval('{table}_id_seq'), {', '.join(f'r.{name}' for name in names)} "
             f"FROM (SELECT unnest(from_json(?, '{shape}')) AS r)",
             (text_of_rows,),

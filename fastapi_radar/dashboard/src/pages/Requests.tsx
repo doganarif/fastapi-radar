@@ -97,7 +97,7 @@ export function Requests({ place, live }: { place: Place; live: boolean }) {
             />
           ) : (
             <div className="scroll">
-              <ol className="rows" ref={list}>
+              <ol className="rows" ref={list} onPointerMove={feed.onPointerMove}>
                 {items.map((item) => (
                   <li key={item.id} className={item.id > feed.seenId ? "new" : undefined}>
                     <Row item={item} selected={item.request_id === selected} filter={filter} />
